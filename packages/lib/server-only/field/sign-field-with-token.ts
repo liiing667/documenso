@@ -97,7 +97,10 @@ export const signFieldWithToken = async ({
     throw new Error(`Document ${envelope.id} must be pending for signing`);
   }
 
+  // An assistant may insert values into a field belonging to another recipient,
+  // so the target recipient's signing window must be open too.
   assertRecipientNotExpired(recipient);
+  assertRecipientNotExpired(field.recipient);
 
   if (recipient.signingStatus === SigningStatus.SIGNED || field.recipient.signingStatus === SigningStatus.SIGNED) {
     throw new Error(`Recipient ${recipient.id} has already signed`);

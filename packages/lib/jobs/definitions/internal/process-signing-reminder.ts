@@ -6,6 +6,10 @@ const PROCESS_SIGNING_REMINDER_JOB_DEFINITION_ID = 'internal.process-signing-rem
 
 const PROCESS_SIGNING_REMINDER_JOB_DEFINITION_SCHEMA = z.object({
   recipientId: z.number(),
+  // The nextReminderAt the sweep saw when it queued this run. A resend or an
+  // order change can move it before the job starts, in which case the reminder
+  // must not be sent.
+  scheduledFor: z.coerce.date().optional(),
 });
 
 export type TProcessSigningReminderJobDefinition = z.infer<typeof PROCESS_SIGNING_REMINDER_JOB_DEFINITION_SCHEMA>;

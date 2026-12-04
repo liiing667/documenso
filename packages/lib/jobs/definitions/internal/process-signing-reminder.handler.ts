@@ -19,6 +19,7 @@ import { RECIPIENT_ROLES_DESCRIPTION } from '../../../constants/recipient-roles'
 import { buildEnvelopeEmailHeaders } from '../../../server-only/email/build-envelope-email-headers';
 import { getEmailContext } from '../../../server-only/email/get-email-context';
 import { assertOrganisationRatesAndLimits } from '../../../server-only/rate-limit/assert-organisation-rates-and-limits';
+import { isRecipientEligibleForReminder } from '../../../server-only/recipient/reminder-eligibility';
 import { updateRecipientNextReminder } from '../../../server-only/recipient/update-recipient-next-reminder';
 import { triggerWebhook } from '../../../server-only/webhooks/trigger/trigger-webhook';
 import { DOCUMENT_AUDIT_LOG_TYPE, DOCUMENT_EMAIL_TYPE } from '../../../types/document-audit-logs';
@@ -32,33 +33,92 @@ import type { JobRunIO } from '../../client/_internal/job';
 import type { TProcessSigningReminderJobDefinition } from './process-signing-reminder';
 
 export const run = async ({ payload, io }: { payload: TProcessSigningReminderJobDefinition; io: JobRunIO }) => {
-  const { recipientId } = payload;
+  const { recipientId, scheduledFor } = payload;
   const now = new Date();
 
-  // Atomically claim this reminder by setting lastReminderSentAt and clearing
-  // nextReminderAt so no other sweep picks it up. The expiration filter
-  // guards against races where the expiration sweep hasn't yet flagged
-  // a recipient whose deadline has already passed.
-  const updatedCount = await prisma.recipient.updateMany({
-    where: {
-      id: recipientId,
-      signingStatus: SigningStatus.NOT_SIGNED,
-      sendStatus: SendStatus.SENT,
-      role: { not: RecipientRole.CC },
-      OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-      envelope: {
-        status: DocumentStatus.PENDING,
-        deletedAt: null,
+  // Claiming and the eligibility check are cached together so a retry after a
+  // failed send resumes what the first attempt already claimed instead of
+  // finding `nextReminderAt` cleared and silently dropping the reminder.
+  const claimedCount = await io.runTask('claim-reminder', async () => {
+    const latestRecipient = await prisma.recipient.findFirst({
+      where: { id: recipientId },
+      select: {
+        id: true,
+        role: true,
+        signingStatus: true,
+        sendStatus: true,
+        expiresAt: true,
+        signingOrder: true,
+        nextReminderAt: true,
+        envelope: {
+          select: {
+            status: true,
+            deletedAt: true,
+            signatureLevel: true,
+            documentMeta: {
+              select: {
+                signingOrder: true,
+              },
+            },
+            recipients: {
+              select: {
+                id: true,
+                role: true,
+                signingStatus: true,
+                signingOrder: true,
+              },
+            },
+          },
+        },
       },
-    },
-    data: {
-      lastReminderSentAt: now,
-      nextReminderAt: null,
-      reminderCount: { increment: 1 },
-    },
+    });
+
+    if (
+      !latestRecipient ||
+      !isRecipientEligibleForReminder({
+        recipient: latestRecipient,
+        envelope: latestRecipient.envelope,
+        now,
+      })
+    ) {
+      return 0;
+    }
+
+    // A sweep carries the schedule it saw when it queued this job. A resend,
+    // expiry refresh or order change moves `nextReminderAt`; if it is no
+    // longer due, the queued reminder is stale and must stand down.
+    if (latestRecipient.nextReminderAt && latestRecipient.nextReminderAt > now) {
+      return 0;
+    }
+
+    if (scheduledFor && !latestRecipient.nextReminderAt) {
+      return 0;
+    }
+
+    const result = await prisma.recipient.updateMany({
+      where: {
+        id: recipientId,
+        signingStatus: SigningStatus.NOT_SIGNED,
+        sendStatus: SendStatus.SENT,
+        role: { not: RecipientRole.CC },
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        ...(latestRecipient.nextReminderAt ? { nextReminderAt: { lte: now } } : {}),
+        envelope: {
+          status: DocumentStatus.PENDING,
+          deletedAt: null,
+        },
+      },
+      data: {
+        lastReminderSentAt: now,
+        nextReminderAt: null,
+        reminderCount: { increment: 1 },
+      },
+    });
+
+    return result.count;
   });
 
-  if (updatedCount.count === 0) {
+  if (claimedCount === 0) {
     io.logger.info(`Recipient ${recipientId} no longer eligible for reminder, skipping`);
     return;
   }
@@ -101,6 +161,11 @@ export const run = async ({ payload, io }: { payload: TProcessSigningReminderJob
 
   if (!envelope.documentMeta) {
     io.logger.warn(`Envelope ${envelope.id} missing documentMeta`);
+    return;
+  }
+
+  if (!isRecipientEligibleForReminder({ recipient, envelope, now })) {
+    io.logger.info(`Recipient ${recipientId} no longer eligible after being claimed, skipping`);
     return;
   }
 
@@ -206,23 +271,25 @@ export const run = async ({ payload, io }: { payload: TProcessSigningReminderJob
   // Meter reminder emails against the organisation email quota/stats. Reminders
   // are unsolicited (the recipient didn't opt in to them) and can recur, so they
   // must be bounded by the same org limits as other outbound emails.
-  const isRateLimited = await assertOrganisationRatesAndLimits({
-    organisationId,
-    organisationClaim: claims,
-    type: 'email',
-    count: 1,
-  })
-    .then(() => false)
-    .catch((_err) => {
-      io.logger.warn({
-        msg: 'Signing reminder dropped: org email limit exceeded',
-        organisationId,
-        recipientId: recipient.id,
-        envelopeId: envelope.id,
-      });
+  const isRateLimited = await io.runTask('reserve-email-quota', async () =>
+    assertOrganisationRatesAndLimits({
+      organisationId,
+      organisationClaim: claims,
+      type: 'email',
+      count: 1,
+    })
+      .then(() => false)
+      .catch((_err) => {
+        io.logger.warn({
+          msg: 'Signing reminder dropped: org email limit exceeded',
+          organisationId,
+          recipientId: recipient.id,
+          envelopeId: envelope.id,
+        });
 
-      return true;
-    });
+        return true;
+      }),
+  );
 
   if (!isRateLimited) {
     io.logger.info(
@@ -256,43 +323,49 @@ export const run = async ({ payload, io }: { payload: TProcessSigningReminderJob
       }),
     ]);
 
-    await emailTransport.sendMail({
-      to: {
-        name: recipient.name,
-        address: recipient.email,
-      },
-      from: senderEmail,
-      replyTo: replyToEmail,
-      subject: emailSubject,
-      html,
-      text,
-      headers: buildEnvelopeEmailHeaders({
-        userId: envelope.userId,
-        envelopeId: envelope.id,
-        teamId: envelope.teamId,
-      }),
-    });
-
-    await prisma.documentAuditLog.create({
-      data: createDocumentAuditLogData({
-        type: DOCUMENT_AUDIT_LOG_TYPE.EMAIL_SENT,
-        envelopeId: envelope.id,
-        data: {
-          recipientEmail: recipient.email,
-          recipientName: recipient.name,
-          recipientId: recipient.id,
-          recipientRole: recipient.role,
-          emailType: DOCUMENT_EMAIL_TYPE.REMINDER,
-          isResending: false,
+    await io.runTask('send-reminder-email', async () => {
+      await emailTransport.sendMail({
+        to: {
+          name: recipient.name,
+          address: recipient.email,
         },
-      }),
+        from: senderEmail,
+        replyTo: replyToEmail,
+        subject: emailSubject,
+        html,
+        text,
+        headers: buildEnvelopeEmailHeaders({
+          userId: envelope.userId,
+          envelopeId: envelope.id,
+          teamId: envelope.teamId,
+        }),
+      });
     });
 
-    await triggerWebhook({
-      event: WebhookTriggerEvents.DOCUMENT_REMINDER_SENT,
-      data: ZWebhookDocumentSchema.parse(mapEnvelopeToWebhookDocumentPayload(envelope)),
-      userId: envelope.userId,
-      teamId: envelope.teamId,
+    await io.runTask('record-reminder-email', async () => {
+      await prisma.documentAuditLog.create({
+        data: createDocumentAuditLogData({
+          type: DOCUMENT_AUDIT_LOG_TYPE.EMAIL_SENT,
+          envelopeId: envelope.id,
+          data: {
+            recipientEmail: recipient.email,
+            recipientName: recipient.name,
+            recipientId: recipient.id,
+            recipientRole: recipient.role,
+            emailType: DOCUMENT_EMAIL_TYPE.REMINDER,
+            isResending: false,
+          },
+        }),
+      });
+    });
+
+    await io.runTask('trigger-reminder-webhook', async () => {
+      await triggerWebhook({
+        event: WebhookTriggerEvents.DOCUMENT_REMINDER_SENT,
+        data: ZWebhookDocumentSchema.parse(mapEnvelopeToWebhookDocumentPayload(envelope)),
+        userId: envelope.userId,
+        teamId: envelope.teamId,
+      });
     });
   }
 
