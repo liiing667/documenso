@@ -27,16 +27,23 @@ export type TBulkSendCsvRowError = {
   message: string;
 };
 
-export type TBulkSendCsvError =
+export type TBulkSendCsvStructuralError =
   | { type: 'PARSE_ERROR' }
   | { type: 'EMPTY' }
   | { type: 'ROW_LIMIT_EXCEEDED'; rowCount: number; maxRows: number }
-  | { type: 'MISSING_COLUMNS'; missingColumns: string[] }
+  | { type: 'MISSING_COLUMNS'; missingColumns: string[] };
+
+export type TBulkSendCsvError =
+  | TBulkSendCsvStructuralError
   | { type: 'INVALID_RECIPIENTS'; rowErrors: TBulkSendCsvRowError[] };
 
 export type TValidateBulkSendCsvResult =
   | { success: true; data: TBulkSendCsvRow[] }
   | { success: false; error: TBulkSendCsvError };
+
+export type TParseBulkSendCsvResult =
+  | { success: true; rows: TBulkSendCsvRow[]; rowErrors: TBulkSendCsvRowError[] }
+  | { success: false; error: TBulkSendCsvStructuralError };
 
 export type ValidateBulkSendCsvOptions = {
   csvContent: string;
@@ -50,17 +57,60 @@ export type ValidateBulkSendCsvOptions = {
   maxRows?: number;
 };
 
+export const BULK_SEND_CSV_MAX_ROWS = 100;
+
+export const getBulkSendEmailColumn = (recipientIndex: number) => `recipient_${recipientIndex + 1}_email`;
+
+export const getBulkSendNameColumn = (recipientIndex: number) => `recipient_${recipientIndex + 1}_name`;
+
 /**
- * Validate the CSV provided for a template bulk send.
- *
- * Returns a discriminated union so callers can surface structured error
- * details, such as which rows contain invalid recipients.
+ * Validate every recipient cell of one CSV row and return its row errors with
+ * the caller-provided 1-indexed row number.
  */
-export const validateBulkSendCsv = ({
+export const validateBulkSendCsvRow = ({
+  row,
+  rowNumber,
+  recipientCount,
+}: {
+  row: TBulkSendCsvRow;
+  rowNumber: number;
+  recipientCount: number;
+}): TBulkSendCsvRowError[] => {
+  const rowErrors: TBulkSendCsvRowError[] = [];
+
+  for (let recipientIndex = 0; recipientIndex < recipientCount; recipientIndex += 1) {
+    const nameKey = getBulkSendNameColumn(recipientIndex);
+    const emailKey = getBulkSendEmailColumn(recipientIndex);
+
+    const parsed = ZRecipientRowSchema.safeParse({
+      name: row[nameKey],
+      email: row[emailKey],
+    });
+
+    if (!parsed.success) {
+      rowErrors.push({
+        row: rowNumber,
+        column: emailKey,
+        message: parsed.error.issues?.[0]?.message ?? 'Invalid value',
+      });
+    }
+  }
+
+  return rowErrors;
+};
+
+/**
+ * Parse a bulk send CSV and validate its structure and recipient values.
+ *
+ * Unlike {@link validateBulkSendCsv}, invalid recipient rows are reported in
+ * `rowErrors` instead of rejecting the whole file, so callers can create an
+ * import with per-row results and retry only the failed rows.
+ */
+export const parseBulkSendCsv = ({
   csvContent,
   recipientCount,
-  maxRows = 100,
-}: ValidateBulkSendCsvOptions): TValidateBulkSendCsvResult => {
+  maxRows = BULK_SEND_CSV_MAX_ROWS,
+}: ValidateBulkSendCsvOptions): TParseBulkSendCsvResult => {
   let rows: TBulkSendCsvRow[];
 
   try {
@@ -77,9 +127,9 @@ export const validateBulkSendCsv = ({
     return { success: false, error: { type: 'ROW_LIMIT_EXCEEDED', rowCount: rows.length, maxRows } };
   }
 
-  const csvHeaders = Object.keys(rows[0]);
+  const csvHeaders = Object.keys(rows[0] ?? {});
 
-  const requiredHeaders = Array.from({ length: recipientCount }, (_, index) => `recipient_${index + 1}_email`);
+  const requiredHeaders = Array.from({ length: recipientCount }, (_, index) => getBulkSendEmailColumn(index));
 
   const missingColumns = requiredHeaders.filter((header) => !csvHeaders.includes(header));
 
@@ -90,28 +140,46 @@ export const validateBulkSendCsv = ({
   const rowErrors: TBulkSendCsvRowError[] = [];
 
   for (const [rowIndex, row] of rows.entries()) {
-    for (let recipientIndex = 0; recipientIndex < recipientCount; recipientIndex += 1) {
-      const nameKey = `recipient_${recipientIndex + 1}_name`;
-      const emailKey = `recipient_${recipientIndex + 1}_email`;
-
-      const parsed = ZRecipientRowSchema.safeParse({
-        name: row[nameKey],
-        email: row[emailKey],
-      });
-
-      if (!parsed.success) {
-        rowErrors.push({
-          row: rowIndex + 1,
-          column: emailKey,
-          message: parsed.error.issues?.[0]?.message ?? 'Invalid value',
-        });
-      }
-    }
+    rowErrors.push(...validateBulkSendCsvRow({ row, rowNumber: rowIndex + 1, recipientCount }));
   }
 
-  if (rowErrors.length > 0) {
-    return { success: false, error: { type: 'INVALID_RECIPIENTS', rowErrors } };
+  return { success: true, rows, rowErrors };
+};
+
+/**
+ * Validate the CSV provided for a template bulk send.
+ *
+ * Returns a discriminated union so callers can surface structured error
+ * details, such as which rows contain invalid recipients.
+ */
+export const validateBulkSendCsv = (options: ValidateBulkSendCsvOptions): TValidateBulkSendCsvResult => {
+  const parsed = parseBulkSendCsv(options);
+
+  if (!parsed.success) {
+    return { success: false, error: parsed.error };
   }
 
-  return { success: true, data: rows };
+  if (parsed.rowErrors.length > 0) {
+    return { success: false, error: { type: 'INVALID_RECIPIENTS', rowErrors: parsed.rowErrors } };
+  }
+
+  return { success: true, data: parsed.rows };
+};
+
+/**
+ * Group the row errors produced by {@link parseBulkSendCsv} by 1-indexed row
+ * number so an import row can carry its own validation outcome.
+ */
+export const groupBulkSendCsvRowErrors = (
+  rowErrors: TBulkSendCsvRowError[],
+): Map<number, TBulkSendCsvRowError[]> => {
+  const errorsByRow = new Map<number, TBulkSendCsvRowError[]>();
+
+  for (const rowError of rowErrors) {
+    const existing = errorsByRow.get(rowError.row) ?? [];
+    existing.push(rowError);
+    errorsByRow.set(rowError.row, existing);
+  }
+
+  return errorsByRow;
 };

@@ -65,6 +65,7 @@ model User {
 
   folders   Folder[]
   envelopes Envelope[]
+  bulkSendImports TemplateBulkSendImport[]
 
   verificationTokens VerificationToken[]
   apiTokens          ApiToken[]
@@ -509,6 +510,7 @@ model Envelope {
   documentMeta   DocumentMeta @relation(fields: [documentMetaId], references: [id])
 
   envelopeAttachments EnvelopeAttachment[]
+  bulkSendImportRows  TemplateBulkSendImportRow[]
 
   @@index([type])
   @@index([status])
@@ -1120,6 +1122,7 @@ model Team {
   apiTokens  ApiToken[]
   webhooks   Webhook[]
   teamGroups TeamGroup[]
+  bulkSendImports TemplateBulkSendImport[]
 
   organisationId String
   organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
@@ -1436,4 +1439,85 @@ model AdminTag {
 
   @@index([userId])
   @@index([organisationId])
+}
+
+enum TemplateBulkSendImportStatus {
+  PROCESSING
+  COMPLETED
+  PARTIAL
+  FAILED
+}
+
+enum TemplateBulkSendImportRowStatus {
+  PENDING
+  SUCCESS
+  FAILED
+}
+
+/// One CSV upload for a template bulk send. The import is the stable identity
+/// shared by the initial processing and every failed-row retry, so retries only
+/// touch rows that never produced a document.
+model TemplateBulkSendImport {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  completedAt DateTime?
+
+  userId Int
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  teamId Int
+  team   Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  /// Legacy numeric template id (mapSecondaryIdToTemplateId), matching the
+  /// templateId used by the bulk send dialog and job payload.
+  templateId Int
+
+  sendImmediately Boolean @default(false)
+
+  status TemplateBulkSendImportStatus @default(PROCESSING)
+
+  totalRows    Int @default(0)
+  successCount Int @default(0)
+  failedCount  Int @default(0)
+
+  rows TemplateBulkSendImportRow[]
+
+  @@index([teamId, templateId])
+  @@index([userId])
+  @@index([status])
+}
+
+model TemplateBulkSendImportRow {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  processedAt DateTime?
+
+  importId String
+  import   TemplateBulkSendImport @relation(fields: [importId], references: [id], onDelete: Cascade)
+
+  /// 1-indexed row number excluding the header row, matching CSV error rows.
+  rowNumber Int
+
+  /// Raw CSV row keyed by column header (recipient_1_email, ...).
+  data Json
+
+  status TemplateBulkSendImportRowStatus @default(PENDING)
+
+  /// Column that failed validation, such as recipient_1_email.
+  column String?
+
+  errorMessage String?
+
+  /// The draft/sent envelope created for this row. Never overwritten once set,
+  /// which is what makes a retry idempotent.
+  envelopeId String?
+  envelope   Envelope? @relation(fields: [envelopeId], references: [id], onDelete: SetNull)
+
+  attempts Int @default(0)
+
+  @@unique([importId, rowNumber])
+  @@index([importId, status])
+  @@index([envelopeId])
 }

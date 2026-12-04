@@ -19,10 +19,12 @@ import { deleteTemplate } from '@documenso/lib/server-only/template/delete-templ
 import { deleteTemplateDirectLink } from '@documenso/lib/server-only/template/delete-template-direct-link';
 import { findOrganisationTemplates } from '@documenso/lib/server-only/template/find-organisation-templates';
 import { findTemplates } from '@documenso/lib/server-only/template/find-templates';
+import { createTemplateBulkSendImport } from '@documenso/lib/server-only/template/bulk-send/create-bulk-send-import';
+import { getTemplateBulkSendImport } from '@documenso/lib/server-only/template/bulk-send/get-bulk-send-import';
+import { retryTemplateBulkSendImport } from '@documenso/lib/server-only/template/bulk-send/retry-bulk-send-import';
 import { getOrganisationTemplateById } from '@documenso/lib/server-only/template/get-organisation-template-by-id';
 import { getTemplateById } from '@documenso/lib/server-only/template/get-template-by-id';
 import { toggleTemplateDirectLink } from '@documenso/lib/server-only/template/toggle-template-direct-link';
-import { validateBulkSendCsv } from '@documenso/lib/server-only/template/validate-bulk-send-csv';
 import { fireAndForget } from '@documenso/lib/universal/fire-and-forget';
 import { putNormalizedPdfFileServerSide } from '@documenso/lib/universal/upload/put-file.server';
 import { getPresignPostUrl } from '@documenso/lib/universal/upload/server-actions';
@@ -38,6 +40,8 @@ import { findTemplatesInternalRoute } from './find-templates-internal';
 import { getTemplatesByIdsRoute } from './get-templates-by-ids';
 import {
   ZBulkSendTemplateMutationSchema,
+  ZGetBulkSendImportRequestSchema,
+  ZRetryBulkSendImportMutationSchema,
   ZCreateDocumentFromDirectTemplateRequestSchema,
   ZCreateDocumentFromTemplateRequestSchema,
   ZCreateDocumentFromTemplateResponseSchema,
@@ -824,28 +828,16 @@ export const templateRouter = router({
       });
     }
 
-    const template = await getTemplateById({
-      id: {
-        type: 'templateId',
-        id: templateId,
-      },
-      teamId,
+    const importResult = await createTemplateBulkSendImport({
       userId: user.id,
-    });
-
-    if (!template) {
-      throw new AppError(AppErrorCode.NOT_FOUND, {
-        message: 'Template not found',
-      });
-    }
-
-    const csvValidationResult = validateBulkSendCsv({
+      teamId,
+      templateId,
       csvContent: csv,
-      recipientCount: template.recipients.length,
+      sendImmediately,
     });
 
-    if (!csvValidationResult.success) {
-      return { success: false as const, error: csvValidationResult.error };
+    if (!importResult.ok) {
+      return { success: false as const, error: importResult.error };
     }
 
     await jobs.triggerJob({
@@ -854,12 +846,88 @@ export const templateRouter = router({
         userId: user.id,
         teamId,
         templateId,
-        csvContent: csv,
+        importId: importResult.importId,
         sendImmediately,
         requestMetadata: ctx.metadata.requestMetadata,
       },
     });
 
-    return { success: true as const };
+    return { success: true as const, importId: importResult.importId };
   }),
+
+  /**
+   * Per-row results for a template bulk send import.
+   * @private
+   */
+  getBulkSendImport: authenticatedProcedure
+    .input(ZGetBulkSendImportRequestSchema)
+    .query(async ({ ctx, input }) => {
+      const { user } = ctx;
+      const { importId, teamId } = input;
+
+      return await getTemplateBulkSendImport({
+        importId,
+        userId: user.id,
+        teamId,
+      });
+    }),
+
+  /**
+   * Retry only the failed rows of an existing bulk send import, optionally
+   * applying a corrected CSV to those rows.
+   * @private
+   */
+  retryBulkSendImport: authenticatedProcedure
+    .input(ZRetryBulkSendImportMutationSchema)
+    .mutation(async ({ ctx, input }) => {
+      const { user } = ctx;
+      const { importId, teamId, csv } = input;
+
+      ctx.logger.info({
+        input: {
+          importId,
+          teamId,
+          hasCorrectedCsv: csv !== undefined,
+        },
+      });
+
+      if (csv !== undefined && csv.length > 4 * 1024 * 1024) {
+        throw new AppError(AppErrorCode.LIMIT_EXCEEDED, {
+          message: 'File size exceeds 4MB limit',
+          statusCode: 400,
+        });
+      }
+
+      const retryResult = await retryTemplateBulkSendImport({
+        importId,
+        userId: user.id,
+        teamId,
+        csvContent: csv,
+      });
+
+      if (!retryResult.ok) {
+        return { success: false as const, error: retryResult.error };
+      }
+
+      if (retryResult.hasPendingRows) {
+        await jobs.triggerJob({
+          name: 'internal.bulk-send-template',
+          payload: {
+            userId: user.id,
+            teamId,
+            templateId: retryResult.templateId,
+            importId,
+            sendImmediately: retryResult.sendImmediately,
+            rowNumbers: retryResult.retriedRowNumbers,
+            requestMetadata: ctx.metadata.requestMetadata,
+          },
+        });
+      }
+
+      return {
+        success: true as const,
+        retriedRowNumbers: retryResult.retriedRowNumbers,
+        hasPendingRows: retryResult.hasPendingRows,
+      };
+    }),
 });

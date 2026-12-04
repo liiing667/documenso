@@ -334,3 +334,54 @@ export type TCreateTemplateMutationSchema = z.infer<typeof ZCreateTemplateMutati
 export type TDuplicateTemplateMutationSchema = z.infer<typeof ZDuplicateTemplateMutationSchema>;
 export type TDeleteTemplateMutationSchema = z.infer<typeof ZDeleteTemplateMutationSchema>;
 export type TBulkSendTemplateMutationSchema = z.infer<typeof ZBulkSendTemplateMutationSchema>;
+
+export const ZBulkSendImportRowStatusSchema = z.enum(['PENDING', 'SUCCESS', 'FAILED']);
+
+export const ZBulkSendImportStatusSchema = z.enum(['PROCESSING', 'COMPLETED', 'PARTIAL', 'FAILED']);
+
+export const ZTemplateBulkSendImportRowSchema = z.object({
+  id: z.string(),
+  rowNumber: z.number(),
+  status: ZBulkSendImportRowStatusSchema,
+  column: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  envelopeId: z.string().nullable(),
+  attempts: z.number(),
+  recipientEmail: z.string(),
+  recipientName: z.string(),
+  data: z.record(z.string(), z.string()),
+  createdAt: z.string(),
+  processedAt: z.string().nullable(),
+});
+
+export const ZTemplateBulkSendImportSchema = z.object({
+  id: z.string(),
+  userId: z.number(),
+  teamId: z.number(),
+  templateId: z.number(),
+  sendImmediately: z.boolean(),
+  status: ZBulkSendImportStatusSchema,
+  totalRows: z.number(),
+  successCount: z.number(),
+  failedCount: z.number(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  completedAt: z.string().nullable(),
+  rows: z.array(ZTemplateBulkSendImportRowSchema),
+});
+
+export const ZGetBulkSendImportRequestSchema = z.object({
+  importId: z.string().min(1),
+  teamId: z.number(),
+});
+
+export const ZRetryBulkSendImportMutationSchema = z.object({
+  importId: z.string().min(1),
+  teamId: z.number(),
+  csv: z.string().max(4 * 1024 * 1024).optional(),
+});
+
+export type TTemplateBulkSendImport = z.infer<typeof ZTemplateBulkSendImportSchema>;
+export type TTemplateBulkSendImportRow = z.infer<typeof ZTemplateBulkSendImportRowSchema>;
+export type TGetBulkSendImportRequestSchema = z.infer<typeof ZGetBulkSendImportRequestSchema>;
+export type TRetryBulkSendImportMutationSchema = z.infer<typeof ZRetryBulkSendImportMutationSchema>;

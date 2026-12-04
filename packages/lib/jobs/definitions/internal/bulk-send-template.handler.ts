@@ -1,9 +1,11 @@
 import { BulkSendCompleteEmail } from '@documenso/email/templates/bulk-send-complete';
 import { sendDocument } from '@documenso/lib/server-only/document/send-document';
+import { processTemplateBulkSendImport } from '@documenso/lib/server-only/template/bulk-send/process-bulk-send-import';
 import { createDocumentFromTemplate } from '@documenso/lib/server-only/template/create-document-from-template';
 import { getTemplateById } from '@documenso/lib/server-only/template/get-template-by-id';
 import { validateBulkSendCsv } from '@documenso/lib/server-only/template/validate-bulk-send-csv';
 import { prisma } from '@documenso/prisma';
+import { TemplateBulkSendImportRowStatus, TemplateBulkSendImportStatus } from '@prisma/client';
 import { msg } from '@lingui/core/macro';
 import { createElement } from 'react';
 
@@ -15,28 +17,30 @@ import { renderEmailWithI18N } from '../../../utils/render-email-with-i18n';
 import type { JobRunIO } from '../../client/_internal/job';
 import type { TBulkSendTemplateJobDefinition } from './bulk-send-template';
 
-export const run = async ({ payload, io }: { payload: TBulkSendTemplateJobDefinition; io: JobRunIO }) => {
-  const { userId, teamId, templateId, csvContent, sendImmediately, requestMetadata } = payload;
+type TBulkSendRunSummary = {
+  totalProcessed: number;
+  successCount: number;
+  failedCount: number;
+  errors: string[];
+};
 
-  const template = await getTemplateById({
-    id: {
-      type: 'templateId',
-      id: templateId,
-    },
-    userId,
-    teamId,
-  });
-
-  if (!template) {
-    throw new Error('Template not found');
-  }
+const runLegacyCsvProcessing = async ({
+  payload,
+  io,
+  template,
+}: {
+  payload: TBulkSendTemplateJobDefinition;
+  io: JobRunIO;
+  template: Awaited<ReturnType<typeof getTemplateById>>;
+}): Promise<TBulkSendRunSummary> => {
+  const { userId, teamId, csvContent, sendImmediately, requestMetadata } = payload;
 
   const { recipients } = template;
 
   // The CSV is validated upfront when the bulk send is uploaded, this acts as
   // a final safeguard prior to processing.
   const csvValidationResult = validateBulkSendCsv({
-    csvContent,
+    csvContent: csvContent ?? '',
     recipientCount: recipients.length,
   });
 
@@ -46,20 +50,11 @@ export const run = async ({ payload, io }: { payload: TBulkSendTemplateJobDefini
 
   const rows = csvValidationResult.data;
 
-  const user = await prisma.user.findFirstOrThrow({
-    where: {
-      id: userId,
-    },
-    select: {
-      email: true,
-      name: true,
-    },
-  });
-
-  const results = {
-    success: 0,
-    failed: 0,
-    errors: [] as string[],
+  const summary: TBulkSendRunSummary = {
+    totalProcessed: rows.length,
+    successCount: 0,
+    failedCount: 0,
+    errors: [],
   };
 
   // Process each row
@@ -112,58 +107,174 @@ export const run = async ({ payload, io }: { payload: TBulkSendTemplateJobDefini
         });
       }
 
-      results.success += 1;
+      summary.successCount += 1;
     } catch (error) {
-      results.failed += 1;
+      summary.failedCount += 1;
 
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
 
-      results.errors.push(`Row ${rowIndex + 1}: Was unable to be processed - ${errorMessage}`);
+      summary.errors.push(`Row ${rowIndex + 1}: Was unable to be processed - ${errorMessage}`);
     }
   }
 
+  return summary;
+};
+
+const markImportFailedFatal = async (importId: string, error: unknown) => {
+  const message = error instanceof Error ? error.message : 'Unknown error';
+
+  await prisma.templateBulkSendImportRow.updateMany({
+    where: {
+      importId,
+      status: TemplateBulkSendImportRowStatus.PENDING,
+    },
+    data: {
+      status: TemplateBulkSendImportRowStatus.FAILED,
+      errorMessage: `Import processing failed: ${message}`,
+      processedAt: new Date(),
+    },
+  });
+
+  const rows = await prisma.templateBulkSendImportRow.findMany({
+    where: {
+      importId,
+    },
+    select: {
+      status: true,
+    },
+  });
+
+  const failedCount = rows.filter((row) => row.status === TemplateBulkSendImportRowStatus.FAILED).length;
+  const successCount = rows.filter((row) => row.status === TemplateBulkSendImportRowStatus.SUCCESS).length;
+
+  await prisma.templateBulkSendImport.update({
+    where: {
+      id: importId,
+    },
+    data: {
+      status:
+        successCount === 0
+          ? TemplateBulkSendImportStatus.FAILED
+          : TemplateBulkSendImportStatus.PARTIAL,
+      successCount,
+      failedCount,
+      completedAt: new Date(),
+    },
+  });
+};
+
+const sendCompletionEmail = async ({
+  userId,
+  teamId,
+  templateTitle,
+  summary,
+}: {
+  userId: number;
+  teamId: number;
+  templateTitle: string;
+  summary: TBulkSendRunSummary;
+}) => {
+  const user = await prisma.user.findFirstOrThrow({
+    where: {
+      id: userId,
+    },
+    select: {
+      email: true,
+      name: true,
+    },
+  });
+
+  const completionTemplate = createElement(BulkSendCompleteEmail, {
+    userName: user.name || user.email,
+    templateName: templateTitle,
+    totalProcessed: summary.totalProcessed,
+    successCount: summary.successCount,
+    failedCount: summary.failedCount,
+    errors: summary.errors,
+    assetBaseUrl: NEXT_PUBLIC_WEBAPP_URL(),
+  });
+
+  const { branding, emailLanguage, senderEmail, emailTransport } = await getEmailContext({
+    emailType: 'INTERNAL',
+    source: {
+      type: 'team',
+      teamId,
+    },
+  });
+
+  const i18n = await getI18nInstance(emailLanguage);
+
+  const [html, text] = await Promise.all([
+    renderEmailWithI18N(completionTemplate, {
+      lang: emailLanguage,
+      branding,
+    }),
+    renderEmailWithI18N(completionTemplate, {
+      lang: emailLanguage,
+      branding,
+      plainText: true,
+    }),
+  ]);
+
+  await emailTransport.sendMail({
+    to: {
+      name: user.name || '',
+      address: user.email,
+    },
+    from: senderEmail,
+    subject: i18n._(msg`Bulk Send Complete: ${templateTitle}`),
+    html,
+    text,
+  });
+};
+
+export const run = async ({ payload, io }: { payload: TBulkSendTemplateJobDefinition; io: JobRunIO }) => {
+  const { userId, teamId, templateId, importId } = payload;
+
+  const template = await getTemplateById({
+    id: {
+      type: 'templateId',
+      id: templateId,
+    },
+    userId,
+    teamId,
+  });
+
+  if (!template) {
+    throw new Error('Template not found');
+  }
+
+  let summary: TBulkSendRunSummary;
+
+  if (importId) {
+    try {
+      const result = await processTemplateBulkSendImport({
+        importId,
+        requestMetadata: payload.requestMetadata,
+        onlyRowNumbers: payload.rowNumbers,
+      });
+
+      summary = {
+        totalProcessed: result.total,
+        successCount: result.success,
+        failedCount: result.failed,
+        errors: result.errors,
+      };
+    } catch (error) {
+      await markImportFailedFatal(importId, error);
+
+      throw error;
+    }
+  } else {
+    summary = await runLegacyCsvProcessing({ payload, io, template });
+  }
+
   await io.runTask('send-completion-email', async () => {
-    const completionTemplate = createElement(BulkSendCompleteEmail, {
-      userName: user.name || user.email,
-      templateName: template.title,
-      totalProcessed: rows.length,
-      successCount: results.success,
-      failedCount: results.failed,
-      errors: results.errors,
-      assetBaseUrl: NEXT_PUBLIC_WEBAPP_URL(),
-    });
-
-    const { branding, emailLanguage, senderEmail, emailTransport } = await getEmailContext({
-      emailType: 'INTERNAL',
-      source: {
-        type: 'team',
-        teamId,
-      },
-    });
-
-    const i18n = await getI18nInstance(emailLanguage);
-
-    const [html, text] = await Promise.all([
-      renderEmailWithI18N(completionTemplate, {
-        lang: emailLanguage,
-        branding,
-      }),
-      renderEmailWithI18N(completionTemplate, {
-        lang: emailLanguage,
-        branding,
-        plainText: true,
-      }),
-    ]);
-
-    await emailTransport.sendMail({
-      to: {
-        name: user.name || '',
-        address: user.email,
-      },
-      from: senderEmail,
-      subject: i18n._(msg`Bulk Send Complete: ${template.title}`),
-      html,
-      text,
+    await sendCompletionEmail({
+      userId,
+      teamId,
+      templateTitle: template.title,
+      summary,
     });
   });
 };
