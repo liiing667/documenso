@@ -93,6 +93,7 @@ export const findOrganisationMemberInvites = async ({
         createdAt: true,
         organisationRole: true,
         status: true,
+        version: true,
       },
     }),
     prisma.organisationMemberInvite.count({

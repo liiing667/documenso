@@ -1,6 +1,4 @@
-import { AppError, AppErrorCode } from '@documenso/lib/errors/app-error';
-import { prisma } from '@documenso/prisma';
-import { OrganisationMemberInviteStatus } from '@prisma/client';
+import { declineOrganisationInvitation } from '@documenso/lib/server-only/organisation/decline-organisation-invitation';
 
 import { maybeAuthenticatedProcedure } from '../trpc';
 import {
@@ -12,26 +10,10 @@ export const declineOrganisationMemberInviteRoute = maybeAuthenticatedProcedure
   .input(ZDeclineOrganisationMemberInviteRequestSchema)
   .output(ZDeclineOrganisationMemberInviteResponseSchema)
   .mutation(async ({ input }) => {
-    const { token } = input;
+    const { token, version } = input;
 
-    const organisationMemberInvite = await prisma.organisationMemberInvite.findFirst({
-      where: {
-        token,
-      },
+    await declineOrganisationInvitation({
+      token,
+      version,
     });
-
-    if (!organisationMemberInvite) {
-      throw new AppError(AppErrorCode.NOT_FOUND);
-    }
-
-    await prisma.organisationMemberInvite.update({
-      where: {
-        id: organisationMemberInvite.id,
-      },
-      data: {
-        status: OrganisationMemberInviteStatus.DECLINED,
-      },
-    });
-
-    // TODO: notify the team owner
   });

@@ -10,9 +10,10 @@ export const acceptOrganisationMemberInviteRoute = maybeAuthenticatedProcedure
   .input(ZAcceptOrganisationMemberInviteRequestSchema)
   .output(ZAcceptOrganisationMemberInviteResponseSchema)
   .mutation(async ({ input }) => {
-    const { token } = input;
+    const { token, version } = input;
 
     return await acceptOrganisationInvitation({
       token,
+      version,
     });
   });

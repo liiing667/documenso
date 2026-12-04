@@ -95,6 +95,15 @@ export enum AppErrorCode {
   CSC_TSP_TIMEOUT = 'CSC_TSP_TIMEOUT',
   CSC_EMBED_FAILED = 'CSC_EMBED_FAILED',
   CSC_BASE_DOCUMENT_MUTATED = 'CSC_BASE_DOCUMENT_MUTATED',
+
+  /**
+   * An organisation invitation transition (accept / decline / revoke)
+   * lost the versioned claim because the invite was already moved to another
+   * state by a concurrent or stale request. Callers should reload the
+   * invitation to render its authoritative terminal state.
+   */
+  ORGANISATION_INVITATION_STATE_CONFLICT = 'ORGANISATION_INVITATION_STATE_CONFLICT',
+
   /**
    * Generic catch-all for CSC HTTP transport failures — network error, non-2xx
    * response without a more specific semantic match, malformed JSON, or
@@ -143,6 +152,7 @@ export const genericErrorCodeToTrpcErrorCodeMap: Record<string, { code: string; 
   [AppErrorCode.CSC_TSP_TIMEOUT]: { code: 'TIMEOUT', status: 408 },
   [AppErrorCode.CSC_EMBED_FAILED]: { code: 'BAD_REQUEST', status: 400 },
   [AppErrorCode.CSC_BASE_DOCUMENT_MUTATED]: { code: 'INTERNAL_SERVER_ERROR', status: 500 },
+  [AppErrorCode.ORGANISATION_INVITATION_STATE_CONFLICT]: { code: 'CONFLICT', status: 409 },
   // Generic transport failure — the TSP is upstream so server-side from our
   // perspective; 500 keeps the caller surface conservative. The TSP's actual
   // HTTP status rides along in AppError.statusCode for the few callers that

@@ -13,6 +13,9 @@ export const ZGetOrganisationMemberInvitesResponseSchema = OrganisationMemberInv
   email: true,
   createdAt: true,
   token: true,
+  organisationRole: true,
+  status: true,
+  version: true,
 })
   .extend({
     organisation: OrganisationSchema.pick({

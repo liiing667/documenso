@@ -1,4 +1,5 @@
 import { useSession } from '@documenso/lib/client-only/providers/session';
+import { ORGANISATION_MEMBER_ROLE_MAP } from '@documenso/lib/constants/organisations-translations';
 import { formatAvatarUrl } from '@documenso/lib/utils/avatars';
 import { trpc } from '@documenso/trpc/react';
 import { AnimateGenericFadeInOut } from '@documenso/ui/components/animate/animate-generic-fade-in-out';
@@ -25,6 +26,7 @@ export const OrganisationInvitations = ({ className }: { className?: string }) =
   const { data, isLoading } = trpc.organisation.member.invite.getMany.useQuery({
     status: OrganisationMemberInviteStatus.PENDING,
   });
+  const { _ } = useLingui();
 
   return (
     <AnimatePresence>
@@ -91,11 +93,24 @@ export const OrganisationInvitations = ({ className }: { className?: string }) =
                             primaryText={
                               <span className="font-semibold text-foreground/80">{invitation.organisation.name}</span>
                             }
-                            secondaryText={`/o/${invitation.organisation.url}`}
+                            secondaryText={
+                              <span>
+                                {`/o/${invitation.organisation.url}`}
+                                <span className="ml-2 text-foreground/70">
+                                  {_(ORGANISATION_MEMBER_ROLE_MAP[invitation.organisationRole])}
+                                </span>
+                              </span>
+                            }
                             rightSideComponent={
                               <div className="ml-auto space-x-2">
-                                <DeclineOrganisationInvitationButton token={invitation.token} />
-                                <AcceptOrganisationInvitationButton token={invitation.token} />
+                                <DeclineOrganisationInvitationButton
+                                  token={invitation.token}
+                                  version={invitation.version}
+                                />
+                                <AcceptOrganisationInvitationButton
+                                  token={invitation.token}
+                                  version={invitation.version}
+                                />
                               </div>
                             }
                           />
@@ -113,10 +128,11 @@ export const OrganisationInvitations = ({ className }: { className?: string }) =
   );
 };
 
-const AcceptOrganisationInvitationButton = ({ token }: { token: string }) => {
+const AcceptOrganisationInvitationButton = ({ token, version }: { token: string; version: number }) => {
   const { _ } = useLingui();
   const { toast } = useToast();
   const { refreshSession } = useSession();
+  const utils = trpc.useUtils();
 
   const {
     mutateAsync: acceptOrganisationInvitation,
@@ -133,6 +149,10 @@ const AcceptOrganisationInvitationButton = ({ token }: { token: string }) => {
       });
     },
     onError: () => {
+      // The invite may have been declined/removed in another window; drop the
+      // stale inbox list so the authoritative state is rendered.
+      void utils.organisation.member.invite.getMany.invalidate();
+
       toast({
         title: _(msg`Something went wrong`),
         description: _(msg`Unable to join this organisation at this time.`),
@@ -144,7 +164,7 @@ const AcceptOrganisationInvitationButton = ({ token }: { token: string }) => {
 
   return (
     <Button
-      onClick={async () => acceptOrganisationInvitation({ token })}
+      onClick={async () => acceptOrganisationInvitation({ token, version })}
       loading={isPending}
       disabled={isPending || isSuccess}
     >
@@ -153,10 +173,11 @@ const AcceptOrganisationInvitationButton = ({ token }: { token: string }) => {
   );
 };
 
-const DeclineOrganisationInvitationButton = ({ token }: { token: string }) => {
+const DeclineOrganisationInvitationButton = ({ token, version }: { token: string; version: number }) => {
   const { _ } = useLingui();
   const { toast } = useToast();
   const { refreshSession } = useSession();
+  const utils = trpc.useUtils();
 
   const {
     mutateAsync: declineOrganisationInvitation,
@@ -173,6 +194,8 @@ const DeclineOrganisationInvitationButton = ({ token }: { token: string }) => {
       });
     },
     onError: () => {
+      void utils.organisation.member.invite.getMany.invalidate();
+
       toast({
         title: _(msg`Something went wrong`),
         description: _(msg`Unable to decline this invitation at this time.`),
@@ -184,7 +207,7 @@ const DeclineOrganisationInvitationButton = ({ token }: { token: string }) => {
 
   return (
     <Button
-      onClick={async () => declineOrganisationInvitation({ token })}
+      onClick={async () => declineOrganisationInvitation({ token, version })}
       loading={isPending}
       disabled={isPending || isSuccess}
       variant="ghost"

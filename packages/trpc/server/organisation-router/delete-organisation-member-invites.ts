@@ -3,6 +3,7 @@ import { AppError, AppErrorCode } from '@documenso/lib/errors/app-error';
 import { getMemberOrganisationRole } from '@documenso/lib/server-only/team/get-member-roles';
 import { buildOrganisationWhereQuery, isOrganisationRoleWithinUserHierarchy } from '@documenso/lib/utils/organisations';
 import { prisma } from '@documenso/prisma';
+import { OrganisationMemberInviteStatus } from '@prisma/client';
 
 import { authenticatedProcedure } from '../trpc';
 import {
@@ -68,12 +69,17 @@ export const deleteOrganisationMemberInvitesRoute = authenticatedProcedure
       });
     }
 
+    // Revocation only removes outstanding (PENDING) invitations. A row that
+    // was accepted or declined in another management window is the lifecycle
+    // record and must not be deleted by a stale Pending-tab action; the
+    // versioned claims in accept/decline make the terminal outcome exclusive.
     await prisma.organisationMemberInvite.deleteMany({
       where: {
         id: {
           in: invitationIds,
         },
         organisationId,
+        status: OrganisationMemberInviteStatus.PENDING,
       },
     });
   });

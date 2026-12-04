@@ -941,6 +941,13 @@ model OrganisationMemberInvite {
 
   status OrganisationMemberInviteStatus @default(PENDING)
 
+  /// Optimistic concurrency version for the accept / decline / revoke
+  /// lifecycle. Each terminal transition claims the row with a conditional
+  /// update matching the version the caller read and increments it, so
+  /// concurrent actions can never overwrite each other into contradictory
+  /// member-list vs invitation-record states.
+  version Int @default(0)
+
   organisationId   String
   organisation     Organisation           @relation(fields: [organisationId], references: [id], onDelete: Cascade)
   organisationRole OrganisationMemberRole

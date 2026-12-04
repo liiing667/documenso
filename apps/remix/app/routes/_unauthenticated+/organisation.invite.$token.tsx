@@ -1,15 +1,17 @@
 import { getOptionalSession } from '@documenso/auth/server/lib/utils/get-session';
 import { useOptionalSession } from '@documenso/lib/client-only/providers/session';
+import { ORGANISATION_MEMBER_ROLE_MAP } from '@documenso/lib/constants/organisations-translations';
 import { AppError, AppErrorCode } from '@documenso/lib/errors/app-error';
 import { findUserByProvidedEmail } from '@documenso/lib/server-only/user/find-user-by-provided-email';
 import { prisma } from '@documenso/prisma';
 import { trpc } from '@documenso/trpc/react';
 import { Button } from '@documenso/ui/primitives/button';
 import { useToast } from '@documenso/ui/primitives/use-toast';
+import { useLingui as useLinguiCore } from '@lingui/react';
 import { Trans, useLingui } from '@lingui/react/macro';
-import { OrganisationMemberInviteStatus } from '@prisma/client';
+import { OrganisationMemberInviteStatus, type OrganisationMemberRole } from '@prisma/client';
 import { useState } from 'react';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useRevalidator, useSearchParams } from 'react-router';
 import { match } from 'ts-pattern';
 
 import type { Route } from './+types/organisation.invite.$token';
@@ -67,6 +69,8 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     token: organisationMemberInvite.token,
     email: organisationMemberInvite.email,
     organisationName,
+    organisationRole: organisationMemberInvite.organisationRole,
+    version: organisationMemberInvite.version,
     userExists: user !== null,
     isSessionUserTheInvitedUser: user !== null && user.id === session.user?.id,
   } as const;
@@ -130,6 +134,8 @@ export default function AcceptInvitationPage({ loaderData }: Route.ComponentProp
       token={data.token}
       email={data.email}
       organisationName={data.organisationName}
+      organisationRole={data.organisationRole}
+      version={data.version}
       userExists={data.userExists}
       isSessionUserTheInvitedUser={data.isSessionUserTheInvitedUser}
     />
@@ -140,6 +146,8 @@ type PendingInvitationProps = {
   token: string;
   email: string;
   organisationName: string;
+  organisationRole: OrganisationMemberRole;
+  version: number;
   userExists: boolean;
   isSessionUserTheInvitedUser: boolean;
 };
@@ -152,12 +160,22 @@ const PendingInvitation = ({
   token,
   email,
   organisationName,
+  organisationRole,
+  version,
   userExists,
   isSessionUserTheInvitedUser,
 }: PendingInvitationProps) => {
   const { t } = useLingui();
   const { toast } = useToast();
   const { refreshSession } = useOptionalSession();
+  const { _: translateRole } = useLinguiCore();
+  const revalidator = useRevalidator();
+
+  const roleLabel = translateRole(ORGANISATION_MEMBER_ROLE_MAP[organisationRole]);
+
+  const resyncToAuthoritativeState = () => {
+    void revalidator.revalidate();
+  };
 
   const [searchParams] = useSearchParams();
   const actionIsDecline = searchParams.get('action') === 'decline';
@@ -174,6 +192,11 @@ const PendingInvitation = ({
     onError: (err) => {
       const error = AppError.parseError(err);
 
+      if (error.code === AppErrorCode.ORGANISATION_INVITATION_STATE_CONFLICT) {
+        resyncToAuthoritativeState();
+        return;
+      }
+
       const failureReason = match(error.code)
         .with(AppErrorCode.LIMIT_EXCEEDED, () => 'CapExceeded' as const)
         .with('SUBSCRIPTION_INACTIVE', () => 'SubscriptionInactive' as const)
@@ -189,7 +212,14 @@ const PendingInvitation = ({
 
       setResult('declined');
     },
-    onError: () => {
+    onError: (err) => {
+      const error = AppError.parseError(err);
+
+      if (error.code === AppErrorCode.ORGANISATION_INVITATION_STATE_CONFLICT) {
+        resyncToAuthoritativeState();
+        return;
+      }
+
       toast({
         title: t`Something went wrong`,
         description: t`Unable to decline this invitation at this time.`,
@@ -251,6 +281,12 @@ const PendingInvitation = ({
             </Trans>
           </p>
 
+          <p className="mt-1 text-muted-foreground text-sm">
+            <Trans>
+              Your role will be <strong>{roleLabel}</strong>.
+            </Trans>
+          </p>
+
           <p className="mt-1 mb-4 text-muted-foreground text-sm">
             <Trans>To accept this invitation you must create an account.</Trans>
           </p>
@@ -277,6 +313,12 @@ const PendingInvitation = ({
         <p className="mt-2 mb-4 text-muted-foreground text-sm">
           <Trans>
             You have been invited to join <strong>{organisationName}</strong> on Documenso.
+          </Trans>
+        </p>
+
+        <p className="mt-1 mb-4 text-muted-foreground text-sm">
+          <Trans>
+            Your role will be <strong>{roleLabel}</strong>.
           </Trans>
         </p>
 
@@ -308,7 +350,7 @@ const PendingInvitation = ({
         <div className="flex items-center gap-x-4">
           <Button
             variant="destructive"
-            onClick={async () => declineInvitation.mutateAsync({ token })}
+            onClick={async () => declineInvitation.mutateAsync({ token, version })}
             loading={declineInvitation.isPending}
             disabled={isPending}
           >
@@ -317,7 +359,7 @@ const PendingInvitation = ({
 
           {!actionIsDecline && (
             <Button
-              onClick={async () => acceptInvitation.mutateAsync({ token })}
+              onClick={async () => acceptInvitation.mutateAsync({ token, version })}
               loading={acceptInvitation.isPending}
               disabled={isPending}
             >
