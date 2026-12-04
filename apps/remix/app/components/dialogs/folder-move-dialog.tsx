@@ -17,7 +17,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { Trans, useLingui } from '@lingui/react/macro';
 import type * as DialogPrimitive from '@radix-ui/react-dialog';
 import { FolderIcon, HomeIcon, Search } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 
@@ -33,6 +33,13 @@ const ZMoveFolderFormSchema = z.object({
 });
 
 type TMoveFolderFormSchema = z.infer<typeof ZMoveFolderFormSchema>;
+
+// The query payload nests subfolders only one level deep and types that nesting
+// loosely; the blocker walk only needs ids and children.
+type FolderTreeNode = {
+  id: string;
+  subfolders?: FolderTreeNode[] | null;
+};
 
 export const FolderMoveDialog = ({ foldersData, folder, isOpen, onOpenChange }: FolderMoveDialogProps) => {
   const { t } = useLingui();
@@ -79,6 +86,17 @@ export const FolderMoveDialog = ({ foldersData, folder, isOpen, onOpenChange }: 
         return;
       }
 
+      if (error.code === AppErrorCode.INVALID_REQUEST) {
+        toast({
+          title: t`Cannot move folder`,
+          description:
+            error.userMessage ?? error.message ?? t`A folder cannot be moved into itself or one of its subfolders.`,
+          variant: 'destructive',
+        });
+
+        return;
+      }
+
       toast({
         title: t`Failed to move folder`,
         description: t`An unknown error occurred while moving the folder.`,
@@ -94,10 +112,52 @@ export const FolderMoveDialog = ({ foldersData, folder, isOpen, onOpenChange }: 
     }
   }, [isOpen, form]);
 
-  // Filter out the current folder, only show folders of the same type, and filter by search term
+  // The moved folder and every folder nested inside it are invalid destinations:
+  // selecting one would close a cycle in the parent tree. The query only loads
+  // two levels, so walk the nested `subfolders` payload that is available.
+  const blockedFolderIds = useMemo(() => {
+    const blocked = new Set<string>();
+
+    if (!folder) {
+      return blocked;
+    }
+
+    blocked.add(folder.id);
+
+    const collectDescendantIds = (nodes: FolderTreeNode[] | null | undefined) => {
+      for (const node of nodes ?? []) {
+        blocked.add(node.id);
+        collectDescendantIds(node.subfolders);
+      }
+    };
+
+    const findMovedFolder = (nodes: FolderTreeNode[] | null | undefined): FolderTreeNode | null => {
+      for (const node of nodes ?? []) {
+        if (node.id === folder.id) {
+          return node;
+        }
+
+        const nested = findMovedFolder(node.subfolders);
+
+        if (nested) {
+          return nested;
+        }
+      }
+
+      return null;
+    };
+
+    const movedFolderInTree = findMovedFolder(foldersData as FolderTreeNode[] | undefined);
+    collectDescendantIds(movedFolderInTree?.subfolders);
+
+    return blocked;
+  }, [folder, foldersData]);
+
+  // Filter out the current folder and its subtree, only show folders of the same
+  // type, and filter by search term.
   const filteredFolders = foldersData?.filter(
     (f) =>
-      f.id !== folder?.id &&
+      !blockedFolderIds.has(f.id) &&
       f.type === folder?.type &&
       (searchTerm === '' || f.name.toLowerCase().includes(searchTerm.toLowerCase())),
   );

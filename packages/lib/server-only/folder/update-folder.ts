@@ -5,6 +5,8 @@ import type { DocumentVisibility } from '@documenso/prisma/generated/types';
 import { TEAM_DOCUMENT_VISIBILITY_MAP } from '../../constants/teams';
 import { buildTeamWhereQuery } from '../../utils/teams';
 import { getTeamById } from '../team/get-team';
+import { isFolderWithinSubtree } from './folder-tree';
+import { lockFolderTreeForTeam } from './folder-tree-lock';
 
 export interface UpdateFolderOptions {
   userId: number;
@@ -42,66 +44,88 @@ export const updateFolder = async ({ userId, teamId, folderId, data }: UpdateFol
     });
   }
 
-  if (parentId) {
-    const parentFolder = await prisma.folder.findFirst({
+  return await prisma.$transaction(async (tx) => {
+    await lockFolderTreeForTeam(tx, teamId);
+
+    // Re-read after acquiring the lock: a concurrent delete or move may have
+    // removed or relocated the folder since the pre-transaction read.
+    const currentFolder = await tx.folder.findFirst({
       where: {
-        id: parentId,
-        team: buildTeamWhereQuery({ teamId, userId }),
+        id: folderId,
+        teamId,
         type: folder.type,
+      },
+      select: {
+        id: true,
+        parentId: true,
       },
     });
 
-    if (!parentFolder) {
+    if (!currentFolder) {
       throw new AppError(AppErrorCode.NOT_FOUND, {
-        message: 'Parent folder not found',
+        message: 'Folder not found',
       });
     }
 
-    if (parentId === folderId) {
-      throw new AppError(AppErrorCode.INVALID_REQUEST, {
-        message: 'Cannot move a folder into itself',
-      });
-    }
-
-    let currentParentId = parentFolder.parentId;
-
-    while (currentParentId) {
-      if (currentParentId === folderId) {
+    // `undefined` means the parent is unchanged (rename/pin/visibility updates).
+    // `null` explicitly moves the folder back to the team root.
+    if (parentId !== undefined && parentId !== null) {
+      if (parentId === folderId) {
         throw new AppError(AppErrorCode.INVALID_REQUEST, {
-          message: 'Cannot move a folder into its descendant',
+          message: 'Cannot move a folder into itself',
+          userMessage: 'A folder cannot be moved into itself.',
         });
       }
 
-      const currentParent = await prisma.folder.findUnique({
+      const parentFolder = await tx.folder.findFirst({
         where: {
-          id: currentParentId,
+          id: parentId,
+          teamId,
+          type: folder.type,
         },
         select: {
+          id: true,
+        },
+      });
+
+      if (!parentFolder) {
+        throw new AppError(AppErrorCode.NOT_FOUND, {
+          message: 'Parent folder not found',
+        });
+      }
+
+      // Validate against the tree as it exists under the lock. The target must
+      // not be the moved folder or any of its descendants, otherwise the parent
+      // links form a cycle and the subtree becomes unreachable from the root.
+      const teamFolders = await tx.folder.findMany({
+        where: {
+          teamId,
+          type: folder.type,
+        },
+        select: {
+          id: true,
           parentId: true,
         },
       });
 
-      if (!currentParent) {
-        break;
+      if (isFolderWithinSubtree(teamFolders, folderId, parentId)) {
+        throw new AppError(AppErrorCode.INVALID_REQUEST, {
+          message: 'Cannot move a folder into its descendant',
+          userMessage: 'A folder cannot be moved into its own subfolder.',
+        });
       }
-
-      currentParentId = currentParent.parentId;
     }
-  }
 
-  return await prisma.folder.update({
-    where: {
-      id: folderId,
-      team: buildTeamWhereQuery({
-        teamId,
-        userId,
-      }),
-    },
-    data: {
-      name,
-      visibility,
-      parentId,
-      pinned,
-    },
+    return await tx.folder.update({
+      where: {
+        id: folderId,
+      },
+      data: {
+        name,
+        visibility,
+        parentId,
+        pinned,
+      },
+    });
   });
 };

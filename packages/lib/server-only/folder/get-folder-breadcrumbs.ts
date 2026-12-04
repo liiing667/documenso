@@ -1,5 +1,5 @@
 import { prisma } from '@documenso/prisma';
-import { TeamMemberRole } from '@prisma/client';
+import { type Folder, TeamMemberRole } from '@prisma/client';
 import { match } from 'ts-pattern';
 
 import { DocumentVisibility } from '../../types/document-visibility';
@@ -12,6 +12,10 @@ export interface GetFolderBreadcrumbsOptions {
   folderId: string;
   type?: TFolderType;
 }
+
+// Safety bound for corrupted parent chains. Real folder trees are far smaller;
+// the visited set below is the primary cycle guard.
+const MAX_BREADCRUMB_DEPTH = 100;
 
 export const getFolderBreadcrumbs = async ({ userId, teamId, folderId, type }: GetFolderBreadcrumbsOptions) => {
   const team = await getTeamById({ userId, teamId });
@@ -38,31 +42,27 @@ export const getFolderBreadcrumbs = async ({ userId, teamId, folderId, type }: G
     ],
   });
 
-  const breadcrumbs = [];
-  let currentFolderId = folderId;
+  const breadcrumbs: Folder[] = [];
+  const visitedFolderIds = new Set<string>();
+  let currentFolderId: string | null = folderId;
+  let depth = 0;
 
-  const currentFolder = await prisma.folder.findFirst({
-    where: whereClause(currentFolderId),
-  });
+  while (currentFolderId && !visitedFolderIds.has(currentFolderId) && depth < MAX_BREADCRUMB_DEPTH) {
+    visitedFolderIds.add(currentFolderId);
+    depth += 1;
 
-  if (!currentFolder) {
-    return [];
-  }
-
-  breadcrumbs.push(currentFolder);
-
-  while (currentFolder?.parentId) {
-    const parentFolder = await prisma.folder.findFirst({
-      where: whereClause(currentFolder.parentId),
+    const currentFolder = await prisma.folder.findFirst({
+      where: whereClause(currentFolderId),
     });
 
-    if (!parentFolder) {
+    // The folder was deleted concurrently or is outside the caller's visibility;
+    // stop at the last resolvable ancestor instead of linking a missing node.
+    if (!currentFolder) {
       break;
     }
 
-    breadcrumbs.unshift(parentFolder);
-    currentFolderId = parentFolder.id;
-    currentFolder.parentId = parentFolder.parentId;
+    breadcrumbs.unshift(currentFolder);
+    currentFolderId = currentFolder.parentId;
   }
 
   return breadcrumbs;
