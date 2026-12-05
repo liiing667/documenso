@@ -1,6 +1,7 @@
 import { TEAM_MEMBER_ROLE_PERMISSIONS_MAP } from '@documenso/lib/constants/teams';
 import { AppError, AppErrorCode } from '@documenso/lib/errors/app-error';
 import { getMemberRoles } from '@documenso/lib/server-only/team/get-member-roles';
+import { recordTeamAccessRevocation } from '@documenso/lib/server-only/team/record-team-access-revocation';
 import { buildTeamWhereQuery, isTeamRoleWithinUserHierarchy } from '@documenso/lib/utils/teams';
 import { prisma } from '@documenso/prisma';
 import { OrganisationGroupType } from '@documenso/prisma/generated/types';
@@ -35,7 +36,15 @@ export const updateTeamGroupRoute = authenticatedProcedure
         }),
       },
       include: {
-        organisationGroup: true,
+        organisationGroup: {
+          include: {
+            organisationGroupMembers: {
+              include: {
+                organisationMember: true,
+              },
+            },
+          },
+        },
       },
     });
 
@@ -74,6 +83,8 @@ export const updateTeamGroupRoute = authenticatedProcedure
       });
     }
 
+    const previousTeamRole = teamGroup.teamRole;
+
     await prisma.teamGroup.update({
       where: {
         id,
@@ -82,4 +93,26 @@ export const updateTeamGroupRoute = authenticatedProcedure
         teamRole: data.teamRole,
       },
     });
+
+    // Changing a group's team role moves every member of the backing
+    // organisation group; invalidate their derived identity and re-evaluate
+    // their historical documents in one trace.
+    const affectedMembers = teamGroup.organisationGroup.organisationGroupMembers.map((organisationGroupMember) => ({
+      organisationMemberId: organisationGroupMember.organisationMemberId,
+      userId: organisationGroupMember.organisationMember.userId,
+      beforeRole: previousTeamRole,
+    }));
+
+    if (affectedMembers.length > 0) {
+      try {
+        await recordTeamAccessRevocation({
+          teamId: teamGroup.teamId,
+          reason: 'TEAM_GROUP_ROLE_UPDATED',
+          actorUserId: user.id,
+          members: affectedMembers,
+        });
+      } catch (error) {
+        ctx.logger.error({ error }, 'Failed to record team access revocation trace');
+      }
+    }
   });

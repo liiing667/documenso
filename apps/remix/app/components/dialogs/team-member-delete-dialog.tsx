@@ -1,3 +1,4 @@
+import { useSession } from '@documenso/lib/client-only/providers/session';
 import { trpc } from '@documenso/trpc/react';
 import { Alert, AlertDescription } from '@documenso/ui/primitives/alert';
 import { AvatarWithText } from '@documenso/ui/primitives/avatar';
@@ -51,9 +52,12 @@ export const TeamMemberDeleteDialog = ({
 
   const { _ } = useLingui();
   const { toast } = useToast();
+  const { refreshSession } = useSession();
 
   const { mutateAsync: deleteTeamMember, isPending: isDeletingTeamMember } = trpc.team.member.delete.useMutation({
     onSuccess: () => {
+      void refreshSession().catch(() => undefined);
+
       toast({
         title: _(msg`Success`),
         description: _(msg`You have successfully removed this user from the team.`),

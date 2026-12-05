@@ -4,6 +4,7 @@ import type { EnvelopeType } from '@prisma/client';
 
 import { AppError, AppErrorCode } from '../../errors/app-error';
 import type { EnvelopeIdOptions } from '../../utils/envelope';
+import { canEditTeamDocument } from '../../utils/teams';
 
 export type GetEditorEnvelopeByIdOptions = {
   id: EnvelopeIdOptions;
@@ -24,10 +25,24 @@ export type GetEditorEnvelopeByIdOptions = {
    * Set to null to bypass check.
    */
   type: EnvelopeType | null;
+
+  /**
+   * Enforce the shared edit authority (`canEditTeamDocument`) against the
+   * freshly resolved team role. The app editor route enables this so a stale
+   * client-side Edit entry can never open the editor after a downgrade or
+   * removal. The embed presign authoring flow keeps its own token boundary.
+   */
+  assertEditPermission?: boolean;
 };
 
-export const getEditorEnvelopeById = async ({ id, userId, teamId, type }: GetEditorEnvelopeByIdOptions) => {
-  const { envelopeWhereInput } = await getEnvelopeWhereInput({
+export const getEditorEnvelopeById = async ({
+  id,
+  userId,
+  teamId,
+  type,
+  assertEditPermission = false,
+}: GetEditorEnvelopeByIdOptions) => {
+  const { envelopeWhereInput, team } = await getEnvelopeWhereInput({
     id,
     userId,
     teamId,
@@ -91,6 +106,17 @@ export const getEditorEnvelopeById = async ({ id, userId, teamId, type }: GetEdi
     throw new AppError(AppErrorCode.NOT_FOUND, {
       message: 'Envelope could not be found',
     });
+  }
+
+  if (assertEditPermission) {
+    const isOwner = envelope.userId === userId;
+    const canEdit = canEditTeamDocument(team.currentTeamRole, envelope.visibility, isOwner);
+
+    if (!canEdit) {
+      throw new AppError(AppErrorCode.UNAUTHORIZED, {
+        message: 'You do not have permission to edit this document',
+      });
+    }
   }
 
   return {

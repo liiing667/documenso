@@ -1,3 +1,4 @@
+import { useSession } from '@documenso/lib/client-only/providers/session';
 import { TEAM_MEMBER_ROLE_HIERARCHY } from '@documenso/lib/constants/teams';
 import { EXTENDED_TEAM_MEMBER_ROLE_MAP } from '@documenso/lib/constants/teams-translations';
 import { isTeamRoleWithinUserHierarchy } from '@documenso/lib/utils/teams';
@@ -53,6 +54,7 @@ export const TeamMemberUpdateDialog = ({
 
   const { _ } = useLingui();
   const { toast } = useToast();
+  const { refreshSession } = useSession();
 
   const form = useForm<ZUpdateTeamMemberSchema>({
     resolver: zodResolver(ZUpdateTeamMemberFormSchema),
@@ -72,6 +74,8 @@ export const TeamMemberUpdateDialog = ({
           role,
         },
       });
+
+      void refreshSession().catch(() => undefined);
 
       toast({
         title: _(msg`Success`),

@@ -1,6 +1,7 @@
 import { TEAM_MEMBER_ROLE_PERMISSIONS_MAP } from '@documenso/lib/constants/teams';
 import { AppError, AppErrorCode } from '@documenso/lib/errors/app-error';
 import { getMemberRoles } from '@documenso/lib/server-only/team/get-member-roles';
+import { recordTeamAccessRevocation } from '@documenso/lib/server-only/team/record-team-access-revocation';
 import { buildTeamWhereQuery, isTeamRoleWithinUserHierarchy } from '@documenso/lib/utils/teams';
 import { prisma } from '@documenso/prisma';
 import { OrganisationGroupType, OrganisationMemberRole } from '@documenso/prisma/generated/types';
@@ -43,7 +44,15 @@ export const deleteTeamGroupRoute = authenticatedProcedure
         },
       },
       include: {
-        organisationGroup: true,
+        organisationGroup: {
+          include: {
+            organisationGroupMembers: {
+              include: {
+                organisationMember: true,
+              },
+            },
+          },
+        },
       },
     });
 
@@ -94,4 +103,26 @@ export const deleteTeamGroupRoute = authenticatedProcedure
         teamId,
       },
     });
+
+    // Deleting the TeamGroup removes this team's role grant for every member
+    // of the backing group. Re-resolve their identity and trace the resulting
+    // document access after the deletion has committed.
+    const affectedMembers = group.organisationGroup.organisationGroupMembers.map((organisationGroupMember) => ({
+      organisationMemberId: organisationGroupMember.organisationMemberId,
+      userId: organisationGroupMember.organisationMember.userId,
+      beforeRole: group.teamRole,
+    }));
+
+    if (affectedMembers.length > 0) {
+      try {
+        await recordTeamAccessRevocation({
+          teamId,
+          reason: 'TEAM_GROUP_DELETED',
+          actorUserId: user.id,
+          members: affectedMembers,
+        });
+      } catch (error) {
+        ctx.logger.error({ error }, 'Failed to record team access revocation trace');
+      }
+    }
   });

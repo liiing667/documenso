@@ -24,5 +24,6 @@ export const getEditorEnvelopeRoute = authenticatedProcedure
         id: envelopeId,
       },
       type: null,
+      assertEditPermission: true,
     });
   });

@@ -1,6 +1,7 @@
 import { TEAM_MEMBER_ROLE_PERMISSIONS_MAP } from '@documenso/lib/constants/teams';
 import { AppError, AppErrorCode } from '@documenso/lib/errors/app-error';
 import { getMemberRoles } from '@documenso/lib/server-only/team/get-member-roles';
+import { recordTeamAccessRevocation } from '@documenso/lib/server-only/team/record-team-access-revocation';
 import { generateDatabaseId } from '@documenso/lib/universal/id';
 import { buildTeamWhereQuery, isTeamRoleWithinUserHierarchy } from '@documenso/lib/utils/teams';
 import { prisma } from '@documenso/prisma';
@@ -165,4 +166,34 @@ export const updateTeamMemberRoute = authenticatedProcedure
         },
       });
     });
+
+    const targetOrganisationMember = await prisma.organisationMember.findUnique({
+      where: {
+        id: memberId,
+      },
+      select: {
+        userId: true,
+      },
+    });
+
+    // Coherently invalidate the derived group identity and re-evaluate every
+    // historical document for the downgraded member, recording the trace.
+    if (targetOrganisationMember) {
+      try {
+        await recordTeamAccessRevocation({
+          teamId,
+          reason: 'MEMBER_ROLE_UPDATED',
+          actorUserId: userId,
+          members: [
+            {
+              organisationMemberId: memberId,
+              userId: targetOrganisationMember.userId,
+              beforeRole: currentMemberToUpdateTeamRole,
+            },
+          ],
+        });
+      } catch (error) {
+        ctx.logger.error({ error }, 'Failed to record team access revocation trace');
+      }
+    }
   });
