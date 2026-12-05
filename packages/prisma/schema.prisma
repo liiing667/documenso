@@ -1120,6 +1120,7 @@ model Team {
   apiTokens  ApiToken[]
   webhooks   Webhook[]
   teamGroups TeamGroup[]
+  teamAccessRevocationTraces TeamAccessRevocationTrace[]
 
   organisationId String
   organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
@@ -1436,4 +1437,27 @@ model AdminTag {
 
   @@index([userId])
   @@index([organisationId])
+}
+
+/// Persisted, traceable result of a team access revocation (member role change,
+/// member removal, or team group role change/delete). The `trace` JSON is the
+/// output of `buildTeamAccessRevocationTrace` and re-evaluates every
+/// historical team document for each affected member against the committed
+/// post-revocation group identity.
+model TeamAccessRevocationTrace {
+  id        String   @id
+  createdAt DateTime @default(now())
+
+  teamId Int
+  team   Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  reason       String
+  actorUserId  Int?
+  targetUserIds Int[]
+
+  trace Json
+
+  @@index([teamId])
+  @@index([createdAt])
+  @@index([reason])
 }

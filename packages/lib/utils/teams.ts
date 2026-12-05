@@ -63,6 +63,35 @@ export const canAccessTeamDocument = (role: TeamMemberRole, visibility: Document
 };
 
 /**
+ * Single authority for whether the current team identity may open a team
+ * document in the editor / use the document's Edit entry.
+ *
+ * `role` must be the highest role resolved from the user's CURRENT group
+ * membership on every check (`getHighestTeamRoleInGroup` against a fresh
+ * query). A role carried over from a stale session or group cache must never
+ * be passed here: revocation is only effective once the membership row is
+ * gone or the member has moved to a lower-priority internal group.
+ *
+ * Document owners keep edit access through the owner branch of
+ * `getEnvelopeWhereInput`, independent of the team visibility grant.
+ */
+export const canEditTeamDocument = (
+  role: TeamMemberRole | null | undefined,
+  visibility: DocumentVisibility,
+  isOwner = false,
+) => {
+  if (isOwner) {
+    return true;
+  }
+
+  if (!role) {
+    return false;
+  }
+
+  return TEAM_DOCUMENT_VISIBILITY_MAP[role].some((allowedVisibility) => allowedVisibility === visibility);
+};
+
+/**
  * Compares the provided `currentUserRole` with the provided `roleToCheck` to determine
  * whether the `currentUserRole` has permission to modify the `roleToCheck`.
  *

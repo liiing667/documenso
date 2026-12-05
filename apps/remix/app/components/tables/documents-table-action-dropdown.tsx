@@ -3,7 +3,7 @@ import type { TDocumentMany as TDocumentRow } from '@documenso/lib/types/documen
 import { isDocumentCompleted } from '@documenso/lib/utils/document';
 import { getEnvelopeItemPermissions } from '@documenso/lib/utils/envelope';
 import { findRecipientByEmail } from '@documenso/lib/utils/recipients';
-import { formatDocumentsPath, isMemberManagerOrAbove } from '@documenso/lib/utils/teams';
+import { canEditTeamDocument, formatDocumentsPath, isMemberManagerOrAbove } from '@documenso/lib/utils/teams';
 import { trpc as trpcReact } from '@documenso/trpc/react';
 import { DocumentShareButton } from '@documenso/ui/components/document/document-share-button';
 import {
@@ -76,6 +76,7 @@ export const DocumentsTableActionDropdown = ({ row, onMoveDocument }: DocumentsT
   // const isSigned = recipient?.signingStatus === SigningStatus.SIGNED;
   const isCurrentTeamDocument = team && row.team?.url === team.url;
   const canManageDocument = Boolean(isOwner || isCurrentTeamDocument);
+  const canEditDocument = canEditTeamDocument(team.currentTeamRole, row.visibility, isOwner);
 
   // Cancelling a document is restricted server-side to the document owner or a
   // privileged team member (ADMIN/MANAGER). Mirror that here so plain MEMBERs
@@ -137,7 +138,7 @@ export const DocumentsTableActionDropdown = ({ row, onMoveDocument }: DocumentsT
             </DropdownMenuItem>
           )}
 
-        <DropdownMenuItem disabled={!canManageDocument || isComplete} asChild>
+        <DropdownMenuItem disabled={!canEditDocument || isComplete} asChild>
           <Link to={formatPath}>
             <Edit className="mr-2 h-4 w-4" />
             <Trans>Edit</Trans>

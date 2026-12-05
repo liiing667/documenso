@@ -1,6 +1,7 @@
 import { TEAM_MEMBER_ROLE_PERMISSIONS_MAP } from '@documenso/lib/constants/teams';
 import { AppError, AppErrorCode } from '@documenso/lib/errors/app-error';
 import { getMemberRoles } from '@documenso/lib/server-only/team/get-member-roles';
+import { recordTeamAccessRevocation } from '@documenso/lib/server-only/team/record-team-access-revocation';
 import { buildTeamWhereQuery, isTeamRoleWithinUserHierarchy } from '@documenso/lib/utils/teams';
 import { prisma } from '@documenso/prisma';
 import { OrganisationGroupType } from '@prisma/client';
@@ -141,4 +142,24 @@ export const deleteTeamMemberRoute = authenticatedProcedure
         },
       });
     });
+
+  // The membership link is gone and authored envelopes were reassigned inside
+  // the transaction. Re-evaluate every historical document against the
+  // committed identity (no team grants) and persist the recovery trace.
+  try {
+    await recordTeamAccessRevocation({
+      teamId,
+      reason: 'MEMBER_REMOVED',
+      actorUserId: user.id,
+      members: [
+        {
+          organisationMemberId: memberId,
+          userId: removedMember.organisationMember.userId,
+          beforeRole: currentMemberToDeleteTeamRole,
+        },
+      ],
+    });
+  } catch (error) {
+    ctx.logger.error({ error }, 'Failed to record team access revocation trace');
+  }
   });
