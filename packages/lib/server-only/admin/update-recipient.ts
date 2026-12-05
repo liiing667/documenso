@@ -6,9 +6,10 @@ export type UpdateRecipientOptions = {
   name: string | undefined;
   email: string | undefined;
   role: RecipientRole | undefined;
+  expiresAt?: Date | null;
 };
 
-export const updateRecipient = async ({ id, name, email, role }: UpdateRecipientOptions) => {
+export const updateRecipient = async ({ id, name, email, role, expiresAt }: UpdateRecipientOptions) => {
   const recipient = await prisma.recipient.findFirstOrThrow({
     where: {
       id,
@@ -27,6 +28,7 @@ export const updateRecipient = async ({ id, name, email, role }: UpdateRecipient
       name,
       email: email?.toLowerCase(),
       role,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
     },
   });
 };

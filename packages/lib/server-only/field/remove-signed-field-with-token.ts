@@ -60,6 +60,9 @@ export const removeSignedFieldWithToken = async ({
   }
 
   assertRecipientNotExpired(recipient);
+  // An assistant may clear a field belonging to another recipient, so the
+  // target field owner's signing window must be open as well.
+  assertRecipientNotExpired(field.recipient);
 
   if (recipient?.signingStatus === SigningStatus.SIGNED || field.recipient.signingStatus === SigningStatus.SIGNED) {
     throw new Error(`Recipient ${recipient.id} has already signed`);

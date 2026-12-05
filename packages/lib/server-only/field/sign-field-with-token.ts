@@ -98,6 +98,11 @@ export const signFieldWithToken = async ({
   }
 
   assertRecipientNotExpired(recipient);
+  // An assistant may insert values into a field belonging to another
+  // recipient, so the target field owner's latest signing window must be
+  // open too (an admin extension/shortening is read here, not at reminder
+  // creation).
+  assertRecipientNotExpired(field.recipient);
 
   if (recipient.signingStatus === SigningStatus.SIGNED || field.recipient.signingStatus === SigningStatus.SIGNED) {
     throw new Error(`Recipient ${recipient.id} has already signed`);

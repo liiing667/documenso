@@ -15,7 +15,7 @@ import { ZEnvelopeFieldSchema, ZFieldSchema } from '../../types/field';
 import { ZRecipientLiteSchema } from '../../types/recipient';
 import { isTspEnvelope } from '../../types/signature-level';
 import { isRecipientTurnBySigningOrder } from '../../utils/recipient-groups';
-import { isRecipientExpired } from '../../utils/recipients';
+import { isSigningPageExpired, resolveSigningPageDeadline } from '../../utils/reminder-scheduling';
 import { isRecipientAuthorized } from '../document/is-recipient-authorized';
 import { getTeamSettings } from '../team/get-team-settings';
 import { assertSenderNotDisabled } from '../user/assert-user-not-disabled';
@@ -290,7 +290,18 @@ export const getEnvelopeForRecipientSigning = async ({
     isRecipientsTurn,
     isCompleted: recipient.signingStatus === SigningStatus.SIGNED || envelope.status === DocumentStatus.COMPLETED,
     isRejected: recipient.signingStatus === SigningStatus.REJECTED || envelope.status === DocumentStatus.REJECTED,
-    isExpired: isRecipientExpired(recipient),
+    // Derive the expired state from the LATEST rows. For an assistant
+    // (backup helper) this also considers the deadlines of the later-step
+    // recipients whose fields they can act on, so an admin extension is
+    // reflected on the direct link instead of a reminder-creation snapshot.
+    isExpired: isSigningPageExpired(
+      resolveSigningPageDeadline({
+        tokenRecipient: recipient,
+        allRecipients: envelope.recipients,
+        now: new Date(),
+      }),
+      new Date(),
+    ),
     sender,
     settings: {
       includeSenderDetails: settings.includeSenderDetails,

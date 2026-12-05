@@ -7,7 +7,7 @@ export const updateRecipientRoute = adminProcedure
   .input(ZUpdateRecipientRequestSchema)
   .output(ZUpdateRecipientResponseSchema)
   .mutation(async ({ input, ctx }) => {
-    const { id, name, email, role } = input;
+    const { id, name, email, role, expiresAt } = input;
 
     ctx.logger.info({
       input: {
@@ -15,5 +15,5 @@ export const updateRecipientRoute = adminProcedure
       },
     });
 
-    await updateRecipient({ id, name, email, role });
+    await updateRecipient({ id, name, email, role, expiresAt });
   });

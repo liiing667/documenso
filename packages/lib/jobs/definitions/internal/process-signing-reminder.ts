@@ -6,6 +6,18 @@ const PROCESS_SIGNING_REMINDER_JOB_DEFINITION_ID = 'internal.process-signing-rem
 
 const PROCESS_SIGNING_REMINDER_JOB_DEFINITION_SCHEMA = z.object({
   recipientId: z.number(),
+  /** The reminder record this run is fulfilling (absent for direct callers/tests). */
+  recordId: z.string().optional(),
+  /** The batch the record belongs to. */
+  batchId: z.string().optional(),
+  /**
+   * The `nextReminderAt` the sweep saw when it queued this run. A resend,
+   * deadline extension or order change can move it before the job starts,
+   * in which case the stale reminder must stand down.
+   */
+  scheduledFor: z.coerce.date().optional(),
+  /** True when the run was explicitly enqueued by the failure requeue entry. */
+  isRequeue: z.boolean().optional(),
 });
 
 export type TProcessSigningReminderJobDefinition = z.infer<typeof PROCESS_SIGNING_REMINDER_JOB_DEFINITION_SCHEMA>;

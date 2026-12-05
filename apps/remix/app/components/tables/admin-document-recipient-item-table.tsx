@@ -33,9 +33,18 @@ const ZAdminUpdateRecipientFormSchema = z.object({
   name: z.string().min(1),
   email: zEmail(),
   role: z.nativeEnum(RecipientRole),
+  expiresAt: z.string().optional(),
 });
 
 type TAdminUpdateRecipientFormSchema = z.infer<typeof ZAdminUpdateRecipientFormSchema>;
+
+const toDateTimeLocalValue = (value: Date | null | undefined): string => {
+  if (!value) {
+    return '';
+  }
+
+  return DateTime.fromJSDate(new Date(value)).toLocal().toFormat("yyyy-MM-dd'T'HH:mm");
+};
 
 export type RecipientItemProps = {
   envelopeId: string;
@@ -69,6 +78,7 @@ export const AdminDocumentRecipientItemTable = ({ envelopeId, isDocumentComplete
       name: recipient.name,
       email: recipient.email,
       role: recipient.role,
+      expiresAt: toDateTimeLocalValue(recipient.expiresAt),
     },
   });
 
@@ -116,13 +126,14 @@ export const AdminDocumentRecipientItemTable = ({ envelopeId, isDocumentComplete
     ] satisfies DataTableColumnDef<(typeof recipient)['fields'][number]>[];
   }, []);
 
-  const onUpdateRecipientFormSubmit = async ({ name, email, role }: TAdminUpdateRecipientFormSchema) => {
+  const onUpdateRecipientFormSubmit = async ({ name, email, role, expiresAt }: TAdminUpdateRecipientFormSchema) => {
     try {
       await updateRecipient({
         id: recipient.id,
         name,
         email,
         role,
+        expiresAt: expiresAt ? new Date(expiresAt) : null,
       });
 
       toast({
@@ -142,7 +153,7 @@ export const AdminDocumentRecipientItemTable = ({ envelopeId, isDocumentComplete
 
   return (
     <div>
-      <div className="mb-4 grid grid-cols-4 gap-4 text-sm">
+      <div className="mb-4 grid grid-cols-2 gap-4 text-sm md:grid-cols-5">
         <div>
           <span className="text-muted-foreground">
             <Trans>Send Status</Trans>
@@ -169,6 +180,15 @@ export const AdminDocumentRecipientItemTable = ({ envelopeId, isDocumentComplete
             <Trans>Signing Order</Trans>
           </span>
           <p className="font-medium">{recipient.signingOrder ?? '-'}</p>
+        </div>
+
+        <div>
+          <span className="text-muted-foreground">
+            <Trans>Signing Deadline</Trans>
+          </span>
+          <p className="font-medium">
+            {recipient.expiresAt ? DateTime.fromJSDate(recipient.expiresAt).toLocaleString(DateTime.DATETIME_MED) : '-'}
+          </p>
         </div>
       </div>
 
@@ -244,6 +264,35 @@ export const AdminDocumentRecipientItemTable = ({ envelopeId, isDocumentComplete
                       </SelectContent>
                     </Select>
                   </FormControl>
+
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+
+            <FormField
+              control={form.control}
+              name="expiresAt"
+              render={({ field }) => (
+                <FormItem className="flex-1">
+                  <FormLabel>
+                    <Trans>Signing deadline</Trans>
+                  </FormLabel>
+
+                  <FormControl>
+                    <Input
+                      type="datetime-local"
+                      {...field}
+                      disabled={form.formState.isSubmitting || recipient.signingStatus === SigningStatus.SIGNED}
+                    />
+                  </FormControl>
+
+                  <p className="text-muted-foreground text-xs">
+                    <Trans>
+                      Extending the deadline updates queued reminder dispatch immediately; clearing it removes the
+                      deadline.
+                    </Trans>
+                  </p>
 
                   <FormMessage />
                 </FormItem>

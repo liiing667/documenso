@@ -34,6 +34,9 @@ import { getEnvelopeRoute } from './get-envelope';
 import { getEnvelopeItemsRoute } from './get-envelope-items';
 import { getEnvelopeItemsByTokenRoute } from './get-envelope-items-by-token';
 import { getEnvelopesByIdsRoute } from './get-envelopes-by-ids';
+import { findSigningReminderRecordsRoute } from './reminder-records/find-records';
+import { requeueSigningReminderRecordRoute } from './reminder-records/requeue-record';
+import { triggerSigningReminderBatchRoute } from './reminder-records/trigger-batch';
 import { redistributeEnvelopeRoute } from './redistribute-envelope';
 import { replaceEnvelopeItemPdfRoute } from './replace-envelope-item-pdf';
 import { saveAsTemplateRoute } from './save-as-template';
@@ -97,6 +100,11 @@ export const envelopeRouter = router({
   },
   certificate: {
     downloadPdf: downloadEnvelopeCertificatePdfRoute,
+  },
+  reminder: {
+    findRecords: findSigningReminderRecordsRoute,
+    triggerBatch: triggerSigningReminderBatchRoute,
+    requeueRecord: requeueSigningReminderRecordRoute,
   },
   bulk: {
     move: bulkMoveEnvelopesRoute,

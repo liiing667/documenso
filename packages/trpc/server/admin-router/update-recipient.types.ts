@@ -6,6 +6,9 @@ export const ZUpdateRecipientRequestSchema = z.object({
   name: z.string().optional(),
   email: zEmail().optional(),
   role: z.enum(['CC', 'SIGNER', 'VIEWER', 'APPROVER', 'ASSISTANT']).optional(),
+  // Admin deadline extension/shortening. Reminder dispatch re-reads this
+  // live, so queued reminders obey the new deadline without rescheduling.
+  expiresAt: z.coerce.date().nullable().optional(),
 });
 
 export const ZUpdateRecipientResponseSchema = z.void();

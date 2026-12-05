@@ -15,6 +15,7 @@ import {
 import { Trans } from '@lingui/react/macro';
 import { DocumentStatus, EnvelopeType } from '@prisma/client';
 import {
+  BellRing as BellRingIcon,
   Copy,
   Download,
   Edit,
@@ -115,6 +116,13 @@ export const DocumentPageViewDropdown = ({ envelope }: DocumentPageViewDropdownP
           <Link to={`${documentsPath}/${envelope.id}/logs`}>
             <ScrollTextIcon className="mr-2 h-4 w-4" />
             <Trans>Audit Logs</Trans>
+          </Link>
+        </DropdownMenuItem>
+
+        <DropdownMenuItem asChild>
+          <Link to={`${documentsPath}/${envelope.id}/reminders`}>
+            <BellRingIcon className="mr-2 h-4 w-4" />
+            <Trans>Reminder Records</Trans>
           </Link>
         </DropdownMenuItem>
 
