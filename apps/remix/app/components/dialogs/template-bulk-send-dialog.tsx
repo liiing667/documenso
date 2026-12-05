@@ -14,13 +14,29 @@ import {
   DialogTrigger,
 } from '@documenso/ui/primitives/dialog';
 import { Form, FormControl, FormField, FormItem } from '@documenso/ui/primitives/form/form';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@documenso/ui/primitives/table';
 import { useToast } from '@documenso/ui/primitives/use-toast';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { msg } from '@lingui/core/macro';
 import { useLingui } from '@lingui/react';
 import { Plural, Trans } from '@lingui/react/macro';
-import { File as FileIcon, Upload, X } from 'lucide-react';
-import { useState } from 'react';
+import {
+  CheckCircleIcon,
+  File as FileIcon,
+  LoaderIcon,
+  RotateCcwIcon,
+  Upload,
+  X,
+  XCircleIcon,
+} from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { match } from 'ts-pattern';
 import { z } from 'zod';
@@ -36,6 +52,23 @@ type TBulkSendFormSchema = z.infer<typeof ZBulkSendFormSchema>;
 
 type TBulkSendValidationError = TBulkSendCsvError | { type: 'UPLOAD_ERROR'; code: string };
 
+type TBulkImportRow = {
+  id: string;
+  rowNumber: number;
+  status: 'PENDING' | 'PROCESSING' | 'SUCCESS' | 'FAILED';
+  errors: Array<{ row: number; column: string; message: string }>;
+  errorMessage: string | null;
+  envelopeId: string | null;
+};
+
+type TBulkImport = {
+  id: string;
+  totalRows: number;
+  successCount: number;
+  failedCount: number;
+  rows: TBulkImportRow[];
+};
+
 export type TemplateBulkSendDialogProps = {
   templateId: number;
   recipients: Array<{ email: string; name?: string | null }>;
@@ -43,7 +76,12 @@ export type TemplateBulkSendDialogProps = {
   onSuccess?: () => void;
 };
 
-export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSuccess }: TemplateBulkSendDialogProps) => {
+export const TemplateBulkSendDialog = ({
+  templateId,
+  recipients,
+  trigger,
+  onSuccess,
+}: TemplateBulkSendDialogProps) => {
   const { _ } = useLingui();
   const { toast } = useToast();
 
@@ -51,6 +89,8 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
 
   const [open, setOpen] = useState(false);
   const [validationError, setValidationError] = useState<TBulkSendValidationError | null>(null);
+  const [bulkImport, setBulkImport] = useState<TBulkImport | null>(null);
+  const [isRetrying, setIsRetrying] = useState(false);
 
   const form = useForm<TBulkSendFormSchema>({
     resolver: zodResolver(ZBulkSendFormSchema),
@@ -60,6 +100,33 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
   });
 
   const { mutateAsync: uploadBulkSend } = trpc.template.uploadBulkSend.useMutation();
+  const { mutateAsync: retryBulkSendImportRows } =
+    trpc.template.retryBulkSendImportRows.useMutation();
+  const { mutateAsync: retryBulkSendImportWithCsv } =
+    trpc.template.retryBulkSendImportWithCsv.useMutation();
+
+  const hasInFlightRows =
+    bulkImport?.rows.some((row) => row.status === 'PENDING' || row.status === 'PROCESSING') ??
+    false;
+
+  const { data: polledImport } = trpc.template.getBulkSendImport.useQuery(
+    {
+      importId: bulkImport?.id ?? '',
+      teamId: team?.id,
+    },
+    {
+      enabled: open && bulkImport !== null && hasInFlightRows,
+      refetchInterval: hasInFlightRows ? 2000 : false,
+    },
+  );
+
+  useEffect(() => {
+    if (!polledImport?.success) {
+      return;
+    }
+
+    setBulkImport(polledImport.bulkImport);
+  }, [polledImport]);
 
   const onOpenChange = (value: boolean) => {
     if (form.formState.isSubmitting) {
@@ -70,13 +137,17 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
 
     if (!value) {
       setValidationError(null);
+      setBulkImport(null);
 
       form.reset();
     }
   };
 
   const onDownloadTemplate = () => {
-    const headers = recipients.flatMap((_, index) => [`recipient_${index + 1}_email`, `recipient_${index + 1}_name`]);
+    const headers = recipients.flatMap((_, index) => [
+      `recipient_${index + 1}_email`,
+      `recipient_${index + 1}_name`,
+    ]);
 
     const exampleRow = recipients.flatMap((recipient) => [recipient.email, recipient.name || '']);
 
@@ -113,13 +184,23 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
         return;
       }
 
+      setBulkImport(result.bulkImport);
+
+      const failedCount = result.bulkImport.failedCount;
+
       toast({
         title: _(msg`Success`),
-        description: _(msg`Your bulk send has been initiated. You will receive an email notification upon completion.`),
+        description:
+          failedCount > 0
+            ? _(
+                msg`Bulk send started with ${failedCount} invalid row(s). Fix and retry those rows below; successful rows will not be duplicated.`,
+              )
+            : _(
+                msg`Your bulk send has been initiated. You will receive an email notification upon completion.`,
+              ),
       });
 
-      setOpen(false);
-      form.reset();
+      form.resetField('file');
 
       onSuccess?.();
     } catch (err) {
@@ -128,6 +209,78 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
       const error = AppError.parseError(err);
 
       setValidationError({ type: 'UPLOAD_ERROR', code: error.code });
+    }
+  };
+
+  const onRetryFailedRows = async () => {
+    if (!bulkImport) {
+      return;
+    }
+
+    setIsRetrying(true);
+
+    try {
+      const result = await retryBulkSendImportRows({
+        importId: bulkImport.id,
+        teamId: team?.id,
+      });
+
+      if (result.success) {
+        setBulkImport(result.bulkImport);
+
+        toast({
+          title: _(msg`Retry started`),
+          description: _(
+            msg`Only the failed rows were retried under the same import. Rows that already succeeded were skipped.`,
+          ),
+        });
+      }
+    } catch (err) {
+      const error = AppError.parseError(err);
+
+      toast({
+        title: _(msg`Retry failed`),
+        description: error.message,
+        variant: 'destructive',
+      });
+    } finally {
+      setIsRetrying(false);
+    }
+  };
+
+  const onRetryWithCorrectedCsv = async (file: File) => {
+    if (!bulkImport) {
+      return;
+    }
+
+    setIsRetrying(true);
+    setValidationError(null);
+
+    try {
+      const csv = await file.text();
+
+      const result = await retryBulkSendImportWithCsv({
+        importId: bulkImport.id,
+        teamId: team?.id,
+        csv,
+      });
+
+      if (result.success) {
+        setBulkImport(result.bulkImport);
+
+        toast({
+          title: _(msg`Corrected rows retried`),
+          description: _(
+            msg`The corrected rows were retried under the same import. Rows that already succeeded were skipped.`,
+          ),
+        });
+      }
+    } catch (err) {
+      const error = AppError.parseError(err);
+
+      setValidationError({ type: 'UPLOAD_ERROR', code: error.code });
+    } finally {
+      setIsRetrying(false);
     }
   };
 
@@ -150,8 +303,8 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
 
           <DialogDescription>
             <Trans>
-              Upload a CSV file to create multiple documents from this template. Each row represents one document with
-              its recipient details.
+              Upload a CSV file to create multiple documents from this template. Each row represents
+              one document with its recipient details.
             </Trans>
           </DialogDescription>
         </DialogHeader>
@@ -165,8 +318,8 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
 
               <p className="mt-1 text-muted-foreground text-sm">
                 <Trans>
-                  For each recipient, provide their email (required) and name (optional) in separate columns. Download
-                  the template CSV below for the correct format.
+                  For each recipient, provide their email (required) and name (optional) in separate
+                  columns. Download the template CSV below for the correct format.
                 </Trans>
               </p>
 
@@ -176,7 +329,9 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
 
               <ul className="mt-2 list-inside list-disc text-muted-foreground text-sm">
                 {recipients.map((recipient, index) => (
-                  <li key={index}>{recipient.name ? `${recipient.name} (${recipient.email})` : recipient.email}</li>
+                  <li key={index}>
+                    {recipient.name ? `${recipient.name} (${recipient.email})` : recipient.email}
+                  </li>
                 ))}
               </ul>
             </div>
@@ -204,6 +359,7 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
                             type="file"
                             accept=".csv"
                             className="hidden"
+                            data-testid="bulk-send-csv-input"
                             onChange={(e) => {
                               const file = e.target.files?.[0];
 
@@ -250,7 +406,8 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
 
                   <p className="text-muted-foreground text-xs">
                     <Trans>
-                      Maximum file size: 4MB. Maximum 100 rows per upload. Blank values will use template defaults.
+                      Maximum file size: 4MB. Maximum 100 rows per upload. Blank values will use
+                      template defaults.
                     </Trans>
                   </p>
                 </FormItem>
@@ -262,16 +419,23 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
                 <AlertDescription className="max-h-32 overflow-y-auto">
                   {match(validationError)
                     .with({ type: 'PARSE_ERROR' }, () => (
-                      <Trans>The CSV could not be parsed. Please check the file format and try again.</Trans>
+                      <Trans>
+                        The CSV could not be parsed. Please check the file format and try again.
+                      </Trans>
                     ))
                     .with({ type: 'EMPTY' }, () => (
                       <Trans>
-                        The CSV does not contain any rows. Please add at least one row of recipient details.
+                        The CSV does not contain any rows. Please add at least one row of recipient
+                        details.
                       </Trans>
                     ))
                     .with({ type: 'ROW_LIMIT_EXCEEDED' }, ({ rowCount, maxRows }) => (
                       <Trans>
-                        <Plural value={rowCount} one="The CSV contains # row." other="The CSV contains # rows." />{' '}
+                        <Plural
+                          value={rowCount}
+                          one="The CSV contains # row."
+                          other="The CSV contains # rows."
+                        />{' '}
                         <Plural
                           value={maxRows}
                           one="A maximum of # row is allowed per upload."
@@ -282,8 +446,8 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
                     .with({ type: 'MISSING_COLUMNS' }, ({ missingColumns }) => (
                       <>
                         <Trans>
-                          The CSV is missing the following required columns. Please download the template CSV for the
-                          correct format.
+                          The CSV is missing the following required columns. Please download the
+                          template CSV for the correct format.
                         </Trans>
 
                         <ul className="mt-1 list-inside list-disc">
@@ -297,13 +461,16 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
                     ))
                     .with({ type: 'INVALID_RECIPIENTS' }, ({ rowErrors }) => (
                       <>
-                        <Trans>The CSV contains invalid recipient emails. Please fix the following rows:</Trans>
+                        <Trans>
+                          The CSV contains invalid recipient emails. Please fix the following rows:
+                        </Trans>
 
                         <ul className="mt-1 list-inside list-disc">
                           {rowErrors.map((rowError, index) => (
                             <li key={index}>
                               <Trans>
-                                Row {rowError.row}: <span className="font-mono">{rowError.column}</span> must be a valid
+                                Row {rowError.row}:{' '}
+                                <span className="font-mono">{rowError.column}</span> must be a valid
                                 email or empty
                               </Trans>
                             </li>
@@ -315,12 +482,140 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
                       code === AppErrorCode.LIMIT_EXCEEDED ? (
                         <Trans>The CSV exceeds the maximum file size.</Trans>
                       ) : (
-                        <Trans>Failed to upload CSV. Please check the file format and try again.</Trans>
+                        <Trans>
+                          Failed to upload CSV. Please check the file format and try again.
+                        </Trans>
                       ),
                     )
                     .exhaustive()}
                 </AlertDescription>
               </Alert>
+            )}
+
+            {bulkImport !== null && (
+              <div className="flex flex-col gap-y-3 rounded-lg border p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-medium text-sm">
+                    <Trans>Row results</Trans>
+                  </h3>
+
+                  <p className="text-muted-foreground text-xs">
+                    <Trans>
+                      {bulkImport.successCount} succeeded · {bulkImport.failedCount} failed ·{' '}
+                      {bulkImport.totalRows} total
+                    </Trans>
+                  </p>
+                </div>
+
+                <div className="max-h-48 overflow-y-auto rounded-md border">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="w-16">
+                          <Trans>Row</Trans>
+                        </TableHead>
+                        <TableHead>
+                          <Trans>Status</Trans>
+                        </TableHead>
+                        <TableHead>
+                          <Trans>Details</Trans>
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+
+                    <TableBody>
+                      {bulkImport.rows.map((row) => (
+                        <TableRow key={row.id}>
+                          <TableCell className="font-mono text-xs">{row.rowNumber}</TableCell>
+
+                          <TableCell>
+                            <span className="inline-flex items-center gap-1 text-xs">
+                              {row.status === 'SUCCESS' && (
+                                <>
+                                  <CheckCircleIcon className="h-4 w-4 text-green-600" />
+                                  <Trans>Success</Trans>
+                                </>
+                              )}
+
+                              {row.status === 'FAILED' && (
+                                <>
+                                  <XCircleIcon className="h-4 w-4 text-destructive" />
+                                  <Trans>Failed</Trans>
+                                </>
+                              )}
+
+                              {(row.status === 'PENDING' || row.status === 'PROCESSING') && (
+                                <>
+                                  <LoaderIcon className="h-4 w-4 animate-spin text-muted-foreground" />
+                                  <Trans>
+                                    {row.status === 'PROCESSING' ? 'Processing' : 'Pending'}
+                                  </Trans>
+                                </>
+                              )}
+                            </span>
+                          </TableCell>
+
+                          <TableCell className="text-muted-foreground text-xs">
+                            {row.status === 'SUCCESS' && row.envelopeId ? (
+                              <span className="font-mono">{row.envelopeId}</span>
+                            ) : (
+                              (row.errorMessage ??
+                              row.errors
+                                .map((entry) => `${entry.column}: ${entry.message}`)
+                                .join('; '))
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+
+                {bulkImport.failedCount > 0 && (
+                  <div className="flex flex-col gap-y-2">
+                    <p className="text-muted-foreground text-xs">
+                      <Trans>
+                        Upload a corrected CSV containing exactly one row for each failed row, in
+                        the same order. Successful rows are kept and will not be created again.
+                      </Trans>
+                    </p>
+
+                    <div className="flex items-center gap-2">
+                      <Button asChild variant="outline" size="sm" disabled={isRetrying}>
+                        <label className="cursor-pointer">
+                          <RotateCcwIcon className="mr-2 h-4 w-4" />
+                          <Trans>Upload corrected CSV and retry failed rows</Trans>
+                          <input
+                            type="file"
+                            accept=".csv"
+                            className="hidden"
+                            data-testid="bulk-send-retry-csv-input"
+                            onChange={(event) => {
+                              const file = event.target.files?.[0];
+
+                              if (file) {
+                                void onRetryWithCorrectedCsv(file);
+                              }
+
+                              event.target.value = '';
+                            }}
+                          />
+                        </label>
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        loading={isRetrying}
+                        onClick={() => void onRetryFailedRows()}
+                      >
+                        <Trans>Retry failed rows as-is</Trans>
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
 
             <FormField
@@ -330,7 +625,11 @@ export const TemplateBulkSendDialog = ({ templateId, recipients, trigger, onSucc
                 <FormItem className="flex items-center space-x-2">
                   <FormControl>
                     <div className="flex items-center">
-                      <Checkbox id="send-immediately" checked={field.value} onCheckedChange={field.onChange} />
+                      <Checkbox
+                        id="send-immediately"
+                        checked={field.value}
+                        onCheckedChange={field.onChange}
+                      />
 
                       <label
                         htmlFor="send-immediately"

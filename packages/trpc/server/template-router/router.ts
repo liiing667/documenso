@@ -10,6 +10,13 @@ import { createEnvelope } from '@documenso/lib/server-only/envelope/create-envel
 import { duplicateEnvelope } from '@documenso/lib/server-only/envelope/duplicate-envelope';
 import { updateEnvelope } from '@documenso/lib/server-only/envelope/update-envelope';
 import {
+  applyCorrectedCsvToFailedRows,
+  createBulkSendImportFromCsv,
+  getBulkSendImport,
+  getRetryableRows,
+} from '@documenso/lib/server-only/template/bulk-send-import/bulk-send-import-service';
+import { PrismaBulkSendImportStore } from '@documenso/lib/server-only/template/bulk-send-import/prisma-bulk-send-import-store';
+import {
   createDocumentFromDirectTemplate,
   ZCreateDocumentFromDirectTemplateResponseSchema,
 } from '@documenso/lib/server-only/template/create-document-from-direct-template';
@@ -22,12 +29,14 @@ import { findTemplates } from '@documenso/lib/server-only/template/find-template
 import { getOrganisationTemplateById } from '@documenso/lib/server-only/template/get-organisation-template-by-id';
 import { getTemplateById } from '@documenso/lib/server-only/template/get-template-by-id';
 import { toggleTemplateDirectLink } from '@documenso/lib/server-only/template/toggle-template-direct-link';
-import { validateBulkSendCsv } from '@documenso/lib/server-only/template/validate-bulk-send-csv';
 import { fireAndForget } from '@documenso/lib/universal/fire-and-forget';
 import { putNormalizedPdfFileServerSide } from '@documenso/lib/universal/upload/put-file.server';
 import { getPresignPostUrl } from '@documenso/lib/universal/upload/server-actions';
 import { mapSecondaryIdToTemplateId } from '@documenso/lib/utils/envelope';
-import { mapEnvelopeToTemplateLite, mapEnvelopeToTemplateMany } from '@documenso/lib/utils/templates';
+import {
+  mapEnvelopeToTemplateLite,
+  mapEnvelopeToTemplateMany,
+} from '@documenso/lib/utils/templates';
 import { prisma } from '@documenso/prisma';
 import type { Envelope } from '@prisma/client';
 import { DocumentDataType, EnvelopeType } from '@prisma/client';
@@ -38,6 +47,7 @@ import { findTemplatesInternalRoute } from './find-templates-internal';
 import { getTemplatesByIdsRoute } from './get-templates-by-ids';
 import {
   ZBulkSendTemplateMutationSchema,
+  ZBulkSendUploadSuccessResponseSchema,
   ZCreateDocumentFromDirectTemplateRequestSchema,
   ZCreateDocumentFromTemplateRequestSchema,
   ZCreateDocumentFromTemplateResponseSchema,
@@ -54,10 +64,13 @@ import {
   ZFindOrganisationTemplatesRequestSchema,
   ZFindTemplatesRequestSchema,
   ZFindTemplatesResponseSchema,
+  ZGetBulkSendImportRequestSchema,
   ZGetOrganisationTemplateByIdRequestSchema,
   ZGetOrganisationTemplateByIdResponseSchema,
   ZGetTemplateByIdRequestSchema,
   ZGetTemplateByIdResponseSchema,
+  ZRetryBulkSendImportRequestSchema,
+  ZRetryBulkSendImportWithCsvRequestSchema,
   ZToggleTemplateDirectLinkRequestSchema,
   ZToggleTemplateDirectLinkResponseSchema,
   ZUpdateTemplateRequestSchema,
@@ -806,60 +819,227 @@ export const templateRouter = router({
   /**
    * @private
    */
-  uploadBulkSend: authenticatedProcedure.input(ZBulkSendTemplateMutationSchema).mutation(async ({ ctx, input }) => {
-    const { templateId, teamId, csv, sendImmediately } = input;
-    const { user } = ctx;
+  uploadBulkSend: authenticatedProcedure
+    .input(ZBulkSendTemplateMutationSchema)
+    .mutation(async ({ ctx, input }) => {
+      const { templateId, teamId, csv, sendImmediately } = input;
+      const { user } = ctx;
 
-    ctx.logger.info({
-      input: {
-        templateId,
+      ctx.logger.info({
+        input: {
+          templateId,
+          teamId,
+        },
+      });
+
+      if (csv.length > 4 * 1024 * 1024) {
+        throw new AppError(AppErrorCode.LIMIT_EXCEEDED, {
+          message: 'File size exceeds 4MB limit',
+          statusCode: 400,
+        });
+      }
+
+      const template = await getTemplateById({
+        id: {
+          type: 'templateId',
+          id: templateId,
+        },
         teamId,
-      },
-    });
-
-    if (csv.length > 4 * 1024 * 1024) {
-      throw new AppError(AppErrorCode.LIMIT_EXCEEDED, {
-        message: 'File size exceeds 4MB limit',
-        statusCode: 400,
-      });
-    }
-
-    const template = await getTemplateById({
-      id: {
-        type: 'templateId',
-        id: templateId,
-      },
-      teamId,
-      userId: user.id,
-    });
-
-    if (!template) {
-      throw new AppError(AppErrorCode.NOT_FOUND, {
-        message: 'Template not found',
-      });
-    }
-
-    const csvValidationResult = validateBulkSendCsv({
-      csvContent: csv,
-      recipientCount: template.recipients.length,
-    });
-
-    if (!csvValidationResult.success) {
-      return { success: false as const, error: csvValidationResult.error };
-    }
-
-    await jobs.triggerJob({
-      name: 'internal.bulk-send-template',
-      payload: {
         userId: user.id,
-        teamId,
-        templateId,
-        csvContent: csv,
-        sendImmediately,
-        requestMetadata: ctx.metadata.requestMetadata,
-      },
-    });
+      });
 
-    return { success: true as const };
-  }),
+      if (!template) {
+        throw new AppError(AppErrorCode.NOT_FOUND, {
+          message: 'Template not found',
+        });
+      }
+
+      const store = new PrismaBulkSendImportStore();
+
+      // Persist every row against a single import identity. Invalid rows are
+      // stored as FAILED instead of rejecting the whole upload, so the caller
+      // gets per-row results and can retry only those rows after fixing them.
+      const importResult = await createBulkSendImportFromCsv({
+        store,
+        csvContent: csv,
+        recipientCount: template.recipients.length,
+        templateId,
+        teamId,
+        userId: user.id,
+        sendImmediately,
+      });
+
+      if (!importResult.success) {
+        return { success: false as const, error: importResult.error };
+      }
+
+      await jobs.triggerJob({
+        name: 'internal.bulk-send-template',
+        payload: {
+          userId: user.id,
+          teamId,
+          templateId,
+          importId: importResult.import.id,
+          sendImmediately,
+          requestMetadata: ctx.metadata.requestMetadata,
+        },
+      });
+
+      return {
+        success: true as const,
+        bulkImport: importResult.import,
+      };
+    }),
+
+  /**
+   * @private
+   */
+  getBulkSendImport: authenticatedProcedure
+    .input(ZGetBulkSendImportRequestSchema)
+    .output(ZBulkSendUploadSuccessResponseSchema)
+    .query(async ({ ctx, input }) => {
+      const store = new PrismaBulkSendImportStore();
+
+      const bulkImport = await getBulkSendImport({
+        store,
+        importId: input.importId,
+        userId: ctx.user.id,
+        teamId: input.teamId,
+      });
+
+      return {
+        success: true as const,
+        bulkImport,
+      };
+    }),
+
+  /**
+   * @private
+   */
+  retryBulkSendImportRows: authenticatedProcedure
+    .input(ZRetryBulkSendImportRequestSchema)
+    .output(ZBulkSendUploadSuccessResponseSchema)
+    .mutation(async ({ ctx, input }) => {
+      const store = new PrismaBulkSendImportStore();
+
+      const bulkImport = await getBulkSendImport({
+        store,
+        importId: input.importId,
+        userId: ctx.user.id,
+        teamId: input.teamId,
+      });
+
+      const retryableRows = getRetryableRows(bulkImport);
+
+      if (retryableRows.length === 0) {
+        return {
+          success: true as const,
+          bulkImport,
+        };
+      }
+
+      const retryableRowIds = new Set(retryableRows.map((row) => row.id));
+
+      const rowIds = (input.rowIds ?? retryableRows.map((row) => row.id)).filter((rowId) =>
+        retryableRowIds.has(rowId),
+      );
+
+      if (rowIds.length === 0) {
+        return {
+          success: true as const,
+          bulkImport,
+        };
+      }
+
+      // Same import identity, same user/team/template: only the failed rows are
+      // enqueued again, so rows that already produced a document are never
+      // duplicated.
+      await jobs.triggerJob({
+        name: 'internal.bulk-send-template',
+        payload: {
+          userId: ctx.user.id,
+          teamId: input.teamId,
+          templateId: bulkImport.templateId,
+          importId: bulkImport.id,
+          rowIds,
+          sendImmediately: bulkImport.sendImmediately,
+          requestMetadata: ctx.metadata.requestMetadata,
+        },
+      });
+
+      return {
+        success: true as const,
+        bulkImport,
+      };
+    }),
+
+  /**
+   * @private
+   *
+   * Apply a corrected CSV to the failed rows of an existing import, then
+   * enqueue only those corrected rows under the same import identity.
+   */
+  retryBulkSendImportWithCsv: authenticatedProcedure
+    .input(ZRetryBulkSendImportWithCsvRequestSchema)
+    .output(ZBulkSendUploadSuccessResponseSchema)
+    .mutation(async ({ ctx, input }) => {
+      const store = new PrismaBulkSendImportStore();
+
+      const existingImport = await getBulkSendImport({
+        store,
+        importId: input.importId,
+        userId: ctx.user.id,
+        teamId: input.teamId,
+      });
+
+      const template = await getTemplateById({
+        id: {
+          type: 'templateId',
+          id: existingImport.templateId,
+        },
+        teamId: input.teamId,
+        userId: ctx.user.id,
+      });
+
+      if (!template) {
+        throw new AppError(AppErrorCode.NOT_FOUND, {
+          message: 'Template not found',
+        });
+      }
+
+      const correctedResult = await applyCorrectedCsvToFailedRows({
+        store,
+        bulkImport: existingImport,
+        csvContent: input.csv,
+        recipientCount: template.recipients.length,
+      });
+
+      if (!correctedResult.success) {
+        throw new AppError(AppErrorCode.INVALID_BODY, {
+          message: 'Corrected CSV failed validation',
+        });
+      }
+
+      const retryableRows = getRetryableRows(correctedResult.import);
+
+      if (retryableRows.length > 0) {
+        await jobs.triggerJob({
+          name: 'internal.bulk-send-template',
+          payload: {
+            userId: ctx.user.id,
+            teamId: input.teamId,
+            templateId: existingImport.templateId,
+            importId: existingImport.id,
+            rowIds: retryableRows.map((row) => row.id),
+            sendImmediately: existingImport.sendImmediately,
+            requestMetadata: ctx.metadata.requestMetadata,
+          },
+        });
+      }
+
+      return {
+        success: true as const,
+        bulkImport: correctedResult.import,
+      };
+    }),
 });

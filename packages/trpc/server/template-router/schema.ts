@@ -1,6 +1,9 @@
 import { ZEnvelopeExpirationPeriod } from '@documenso/lib/constants/envelope-expiration';
 import { ZDocumentSchema } from '@documenso/lib/types/document';
-import { ZDocumentAccessAuthTypesSchema, ZDocumentActionAuthTypesSchema } from '@documenso/lib/types/document-auth';
+import {
+  ZDocumentAccessAuthTypesSchema,
+  ZDocumentActionAuthTypesSchema,
+} from '@documenso/lib/types/document-auth';
 import { ZDocumentEmailSettingsSchema } from '@documenso/lib/types/document-email';
 import { ZDocumentFormValuesSchema } from '@documenso/lib/types/document-form-values';
 import {
@@ -20,7 +23,11 @@ import { ZEnvelopeAttachmentTypeSchema } from '@documenso/lib/types/envelope-att
 import { ZFieldMetaPrefillFieldsSchema } from '@documenso/lib/types/field-meta';
 import { ZRecipientEmailSchema } from '@documenso/lib/types/recipient';
 import { ZFindResultResponse, ZFindSearchParamsSchema } from '@documenso/lib/types/search-params';
-import { ZTemplateLiteSchema, ZTemplateManySchema, ZTemplateSchema } from '@documenso/lib/types/template';
+import {
+  ZTemplateLiteSchema,
+  ZTemplateManySchema,
+  ZTemplateSchema,
+} from '@documenso/lib/types/template';
 import { zEmail } from '@documenso/lib/utils/zod';
 import { LegacyTemplateDirectLinkSchema } from '@documenso/prisma/types/template-legacy-schema';
 import { ZDocumentExternalIdSchema } from '@documenso/trpc/server/document-router/schema';
@@ -34,14 +41,21 @@ import { ZSignFieldWithTokenMutationSchema } from '../field-router/schema';
 export const MAX_TEMPLATE_PUBLIC_TITLE_LENGTH = 50;
 export const MAX_TEMPLATE_PUBLIC_DESCRIPTION_LENGTH = 256;
 
-export const ZTemplateTitleSchema = z.string().trim().min(1).max(255).describe('The title of the document.');
+export const ZTemplateTitleSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(255)
+  .describe('The title of the document.');
 
 export const ZTemplatePublicTitleSchema = z
   .string()
   .trim()
   .min(1)
   .max(MAX_TEMPLATE_PUBLIC_TITLE_LENGTH)
-  .describe('The title of the template that will be displayed to the public. Only applicable for public templates.');
+  .describe(
+    'The title of the template that will be displayed to the public. Only applicable for public templates.',
+  );
 
 export const ZTemplatePublicDescriptionSchema = z
   .string()
@@ -327,6 +341,65 @@ export const ZBulkSendTemplateMutationSchema = z.object({
   teamId: z.number(),
   csv: z.string().min(1),
   sendImmediately: z.boolean(),
+});
+
+export const ZBulkSendRowErrorSchema = z.object({
+  row: z.number(),
+  column: z.string(),
+  message: z.string(),
+});
+
+export const ZBulkSendImportRowSchema = z.object({
+  id: z.string(),
+  rowNumber: z.number(),
+  status: z.enum(['PENDING', 'PROCESSING', 'SUCCESS', 'FAILED']),
+  rowData: z.record(z.string().optional()),
+  errors: z.array(ZBulkSendRowErrorSchema),
+  errorMessage: z.string().nullable(),
+  envelopeId: z.string().nullable(),
+  attempts: z.number(),
+  createdAt: z.date(),
+  updatedAt: z.date(),
+});
+
+export const ZBulkSendImportSchema = z.object({
+  id: z.string(),
+  templateId: z.number(),
+  teamId: z.number(),
+  status: z.enum(['PENDING', 'PROCESSING', 'COMPLETED']),
+  sendImmediately: z.boolean(),
+  totalRows: z.number(),
+  successCount: z.number(),
+  failedCount: z.number(),
+  rows: z.array(ZBulkSendImportRowSchema),
+  createdAt: z.date(),
+  updatedAt: z.date(),
+});
+
+export const ZBulkSendUploadSuccessResponseSchema = z.object({
+  success: z.literal(true),
+  bulkImport: ZBulkSendImportSchema,
+});
+
+export const ZGetBulkSendImportRequestSchema = z.object({
+  importId: z.string().min(1),
+  teamId: z.number(),
+});
+
+export const ZRetryBulkSendImportRequestSchema = z.object({
+  importId: z.string().min(1),
+  teamId: z.number(),
+  /**
+   * Optional explicit row selection. When omitted every FAILED row of the
+   * import is retried. SUCCESS rows are never reprocessed.
+   */
+  rowIds: z.array(z.string()).optional(),
+});
+
+export const ZRetryBulkSendImportWithCsvRequestSchema = z.object({
+  importId: z.string().min(1),
+  teamId: z.number(),
+  csv: z.string().min(1),
 });
 
 export type TCreateTemplatePayloadSchema = z.input<typeof ZCreateTemplatePayloadSchema>;

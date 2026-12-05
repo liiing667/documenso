@@ -9,12 +9,19 @@ const BULK_SEND_TEMPLATE_JOB_DEFINITION_SCHEMA = z.object({
   userId: z.number(),
   teamId: z.number(),
   templateId: z.number(),
-  csvContent: z.string(),
+  importId: z.string(),
+  /**
+   * When set, only these import row IDs are processed (retry of failed rows).
+   * When omitted, every pending/failed row without a document is processed.
+   */
+  rowIds: z.array(z.string()).optional(),
   sendImmediately: z.boolean(),
   requestMetadata: ZRequestMetadataSchema.optional(),
 });
 
-export type TBulkSendTemplateJobDefinition = z.infer<typeof BULK_SEND_TEMPLATE_JOB_DEFINITION_SCHEMA>;
+export type TBulkSendTemplateJobDefinition = z.infer<
+  typeof BULK_SEND_TEMPLATE_JOB_DEFINITION_SCHEMA
+>;
 
 export const BULK_SEND_TEMPLATE_JOB_DEFINITION = {
   id: BULK_SEND_TEMPLATE_JOB_DEFINITION_ID,
@@ -29,4 +36,7 @@ export const BULK_SEND_TEMPLATE_JOB_DEFINITION = {
 
     await handler.run({ payload, io });
   },
-} as const satisfies JobDefinition<typeof BULK_SEND_TEMPLATE_JOB_DEFINITION_ID, TBulkSendTemplateJobDefinition>;
+} as const satisfies JobDefinition<
+  typeof BULK_SEND_TEMPLATE_JOB_DEFINITION_ID,
+  TBulkSendTemplateJobDefinition
+>;

@@ -1,8 +1,14 @@
 import { BulkSendCompleteEmail } from '@documenso/email/templates/bulk-send-complete';
 import { sendDocument } from '@documenso/lib/server-only/document/send-document';
+import type { TBulkSendImportRow } from '@documenso/lib/server-only/template/bulk-send-import/bulk-send-import.types';
+import {
+  BULK_SEND_IMPORT_ROW_STATUS,
+  getBulkSendImport,
+  processBulkSendImportRows,
+} from '@documenso/lib/server-only/template/bulk-send-import/bulk-send-import-service';
+import { PrismaBulkSendImportStore } from '@documenso/lib/server-only/template/bulk-send-import/prisma-bulk-send-import-store';
 import { createDocumentFromTemplate } from '@documenso/lib/server-only/template/create-document-from-template';
 import { getTemplateById } from '@documenso/lib/server-only/template/get-template-by-id';
-import { validateBulkSendCsv } from '@documenso/lib/server-only/template/validate-bulk-send-csv';
 import { prisma } from '@documenso/prisma';
 import { msg } from '@lingui/core/macro';
 import { createElement } from 'react';
@@ -15,8 +21,24 @@ import { renderEmailWithI18N } from '../../../utils/render-email-with-i18n';
 import type { JobRunIO } from '../../client/_internal/job';
 import type { TBulkSendTemplateJobDefinition } from './bulk-send-template';
 
-export const run = async ({ payload, io }: { payload: TBulkSendTemplateJobDefinition; io: JobRunIO }) => {
-  const { userId, teamId, templateId, csvContent, sendImmediately, requestMetadata } = payload;
+export const run = async ({
+  payload,
+  io,
+}: {
+  payload: TBulkSendTemplateJobDefinition;
+  io: JobRunIO;
+}) => {
+  const { userId, teamId, templateId, importId, rowIds, sendImmediately, requestMetadata } =
+    payload;
+
+  const store = new PrismaBulkSendImportStore();
+
+  const bulkImport = await getBulkSendImport({
+    store,
+    importId,
+    userId,
+    teamId,
+  });
 
   const template = await getTemplateById({
     id: {
@@ -33,19 +55,6 @@ export const run = async ({ payload, io }: { payload: TBulkSendTemplateJobDefini
 
   const { recipients } = template;
 
-  // The CSV is validated upfront when the bulk send is uploaded, this acts as
-  // a final safeguard prior to processing.
-  const csvValidationResult = validateBulkSendCsv({
-    csvContent,
-    recipientCount: recipients.length,
-  });
-
-  if (!csvValidationResult.success) {
-    throw new Error(`Bulk send CSV failed validation: ${JSON.stringify(csvValidationResult.error)}`);
-  }
-
-  const rows = csvValidationResult.data;
-
   const user = await prisma.user.findFirstOrThrow({
     where: {
       id: userId,
@@ -56,16 +65,10 @@ export const run = async ({ payload, io }: { payload: TBulkSendTemplateJobDefini
     },
   });
 
-  const results = {
-    success: 0,
-    failed: 0,
-    errors: [] as string[],
-  };
-
-  // Process each row
-  for (const [rowIndex, row] of rows.entries()) {
-    try {
-      const envelope = await io.runTask(`create-document-${rowIndex}`, async () => {
+  const processRow = async (row: TBulkSendImportRow) => {
+    const envelope = await io.runTask(
+      `create-document-${row.rowNumber}-${row.attempts}`,
+      async () => {
         return await createDocumentFromTemplate({
           id: {
             type: 'templateId',
@@ -76,8 +79,8 @@ export const run = async ({ payload, io }: { payload: TBulkSendTemplateJobDefini
           recipients: recipients.map((recipient, index) => {
             return {
               id: recipient.id,
-              email: row[`recipient_${index + 1}_email`] || recipient.email,
-              name: row[`recipient_${index + 1}_name`] || recipient.name,
+              email: row.rowData[`recipient_${index + 1}_email`] || recipient.email,
+              name: row.rowData[`recipient_${index + 1}_name`] || recipient.name,
               role: recipient.role,
               signingOrder: recipient.signingOrder,
             };
@@ -88,45 +91,64 @@ export const run = async ({ payload, io }: { payload: TBulkSendTemplateJobDefini
             requestMetadata: requestMetadata || {},
           },
         });
-      });
+      },
+    );
 
-      if (sendImmediately) {
-        await io.runTask(`send-document-${rowIndex}`, async () => {
-          await sendDocument({
-            id: {
-              type: 'envelopeId',
-              id: envelope.id,
-            },
-            userId,
-            teamId,
-            requestMetadata: {
-              source: 'app',
-              auth: 'session',
-              requestMetadata: requestMetadata || {},
-            },
-          }).catch((err) => {
-            console.error(err);
+    if (sendImmediately) {
+      await io.runTask(`send-document-${row.rowNumber}-${row.attempts}`, async () => {
+        await sendDocument({
+          id: {
+            type: 'envelopeId',
+            id: envelope.id,
+          },
+          userId,
+          teamId,
+          requestMetadata: {
+            source: 'app',
+            auth: 'session',
+            requestMetadata: requestMetadata || {},
+          },
+        }).catch((err) => {
+          console.error(err);
 
-            throw new AppError('DOCUMENT_SEND_FAILED');
-          });
+          throw new AppError('DOCUMENT_SEND_FAILED');
         });
-      }
-
-      results.success += 1;
-    } catch (error) {
-      results.failed += 1;
-
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-
-      results.errors.push(`Row ${rowIndex + 1}: Was unable to be processed - ${errorMessage}`);
+      });
     }
+
+    return { envelopeId: envelope.id };
+  };
+
+  await processBulkSendImportRows({
+    store,
+    bulkImport,
+    rowIds,
+    processRow,
+  });
+
+  const updatedImport = await store.getImportById({ id: importId });
+
+  if (!updatedImport) {
+    throw new Error(`Bulk send import ${importId} not found after processing`);
   }
+
+  const failedRows = updatedImport.rows.filter(
+    (row) => row.status === BULK_SEND_IMPORT_ROW_STATUS.FAILED && row.errorMessage,
+  );
+
+  const results = {
+    success: updatedImport.successCount,
+    failed: updatedImport.failedCount,
+    errors: failedRows.map(
+      (row) => `Row ${row.rowNumber}: Was unable to be processed - ${row.errorMessage}`,
+    ),
+  };
 
   await io.runTask('send-completion-email', async () => {
     const completionTemplate = createElement(BulkSendCompleteEmail, {
       userName: user.name || user.email,
       templateName: template.title,
-      totalProcessed: rows.length,
+      totalProcessed: updatedImport.totalRows,
       successCount: results.success,
       failedCount: results.failed,
       errors: results.errors,

@@ -1228,6 +1228,61 @@ model BackgroundJobTask {
   backgroundJob BackgroundJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
 }
 
+enum TemplateBulkSendImportStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+}
+
+enum TemplateBulkSendImportRowStatus {
+  PENDING
+  PROCESSING
+  SUCCESS
+  FAILED
+}
+
+model TemplateBulkSendImport {
+  id              String                           @id
+  status          TemplateBulkSendImportStatus     @default(PENDING)
+  sendImmediately Boolean                          @default(false)
+  totalRows       Int                              @default(0)
+  successCount    Int                              @default(0)
+  failedCount     Int                              @default(0)
+
+  templateId Int
+  userId     Int
+  teamId     Int
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  rows TemplateBulkSendImportRow[]
+
+  @@index([teamId])
+  @@index([templateId])
+  @@index([userId])
+}
+
+model TemplateBulkSendImportRow {
+  id           String                              @id
+  rowNumber    Int
+  status       TemplateBulkSendImportRowStatus     @default(PENDING)
+  rowData      Json
+  errors       Json
+  errorMessage String?
+  envelopeId   String?
+  attempts     Int                                 @default(0)
+
+  importId String
+  import   TemplateBulkSendImport @relation(fields: [importId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([importId, rowNumber])
+  @@index([importId, status])
+}
+
 model AvatarImage {
   id    String @id @default(cuid())
   bytes String

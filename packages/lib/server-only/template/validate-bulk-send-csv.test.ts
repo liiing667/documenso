@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { TBulkSendCsvError, TValidateBulkSendCsvResult } from './validate-bulk-send-csv';
-import { validateBulkSendCsv } from './validate-bulk-send-csv';
+import { validateBulkSendCsv, validateBulkSendCsvRows } from './validate-bulk-send-csv';
 
 const buildCsv = (headers: string[], rows: string[][]) =>
   [headers.join(','), ...rows.map((row) => row.join(','))].join('\n');
@@ -202,6 +202,49 @@ describe('validateBulkSendCsv', () => {
           { row: 1, column: 'recipient_1_email' },
           { row: 2, column: 'recipient_2_email' },
         ],
+      });
+    });
+
+  });
+
+  describe('validateBulkSendCsvRows per-row output', () => {
+    it('returns a success entry for every row of a valid CSV', () => {
+      const csvContent = buildCsv(
+        ['recipient_1_email'],
+        [['alice@example.com'], ['bob@example.com']],
+      );
+
+      const result = validateBulkSendCsvRows({ csvContent, recipientCount: 1 });
+
+      expect(result.success).toBe(true);
+
+      if (!result.success) {
+        return;
+      }
+
+      expect(result.rowResults).toHaveLength(2);
+      expect(result.rowResults.map((row) => row.row)).toEqual([1, 2]);
+      expect(result.rowResults.every((row) => row.errors.length === 0)).toBe(true);
+      expect(result.rowResults[0]?.data.recipient_1_email).toBe('alice@example.com');
+    });
+
+    it('keeps the original validateBulkSendCsv behaviour intact', () => {
+      const csvContent = buildCsv(
+        ['recipient_1_email'],
+        [['alice@example.com'], ['not-an-email']],
+      );
+
+      const result = validateBulkSendCsv({ csvContent, recipientCount: 1 });
+
+      expect(result.success).toBe(false);
+
+      if (result.success) {
+        return;
+      }
+
+      expect(result.error).toMatchObject({
+        type: 'INVALID_RECIPIENTS',
+        rowErrors: [{ row: 2, column: 'recipient_1_email' }],
       });
     });
   });
